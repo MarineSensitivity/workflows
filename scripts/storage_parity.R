@@ -50,12 +50,12 @@ cmp <- function(ver, key, range = NULL) {
   missing_pair <- a$code == "403" && b$code == "404"
   diffs <- c(
     if (a$code != b$code && !missing_pair) sprintf("status %s vs %s", a$code, b$code),
-    if (a$md5  != b$md5)  sprintf("bytes %s/%d vs %s/%d", substr(a$md5, 1, 8), a$bytes, substr(b$md5, 1, 8), b$bytes),
+    if (a$md5  != b$md5 && !missing_pair)  sprintf("bytes %s/%d vs %s/%d", substr(a$md5, 1, 8), a$bytes, substr(b$md5, 1, 8), b$bytes),
     if (b$extra_gzip > 0) sprintf("host body still gzip after decoding (%d layer)", b$extra_gzip),
-    if (ct_a != ct_b && !(ct_a %in% generic)) sprintf("content-type %s vs %s", a$ct, b$ct),
-    if (a$ce != b$ce && !transcoded) sprintf("content-encoding %s vs %s", a$ce, b$ce),
-    if (!etag_eq) sprintf("etag %s vs %s", a$etag, b$etag),
-    if (a$ar != b$ar) sprintf("accept-ranges %s vs %s", a$ar, b$ar),
+    if (ct_a != ct_b && !(ct_a %in% generic) && !missing_pair) sprintf("content-type %s vs %s", a$ct, b$ct),
+    if (a$ce != b$ce && !transcoded && !missing_pair) sprintf("content-encoding %s vs %s", a$ce, b$ce),
+    if (!etag_eq && !missing_pair) sprintf("etag %s vs %s", a$etag, b$etag),
+    if (a$ar != b$ar && !missing_pair) sprintf("accept-ranges %s vs %s", a$ar, b$ar),
     if (!is.null(range) && (a$code != "206" || a$cr != b$cr)) sprintf("range %s [%s] vs %s [%s]", a$code, a$cr, b$code, b$cr))
   notes <- c(if (transcoded) sprintf("edge transcodes gzip -> %s (weak etag)", b$ce),
              if (ct_a != ct_b && ct_a %in% generic) sprintf("content-type %s -> %s", a$ct, b$ct),
