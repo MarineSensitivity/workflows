@@ -44,8 +44,8 @@
 #                                           then (automatic, same render) the STAC
 #                                           catalog entry and a reload of BOTH Shiny
 #                                           instances, public and preview
-#   index     publish_storage_index.qmd (once, not per version)
-#                                        -> storage.marinesensitivity.org index pages.
+#   index     retired 2026-11-13: the storage host (storage.oceanmetrics.io, a Worker over R2)
+#             lists folders itself; publish_storage_index.qmd is in old/.
 #                                           Runs after `all` and after `manifest` too: a
 #                                           release that landed is a bucket that changed.
 #                                           A RESTRICTED release gets no pages by design
@@ -127,18 +127,10 @@ for V in $VERS; do
   esac
 done
 
-# The browsable index, ONCE for the whole bucket (the notebook takes no `ver`): a release that
-# landed is a bucket that changed, and the pages are a projection of it exactly as a manifest is.
+# The browsable index was a projection of the bucket written as index.html objects (old/publish_storage_index.qmd,
+# retired 2026-11-13): the storage host lists folders itself now. `index` is accepted and does nothing.
 case "$STAGE" in
-  all|manifest|index)
-    if [ -z "${BACKFILL_NO_INDEX:-}" ]; then
-      echo "--- storage index  $(date +%H:%M) ---"
-      log="_output/logs/backfill_publish_storage_index_$(date +%Y%m%dT%H%M%S).log"
-      mkdir -p _output/logs
-      scripts/srv_render.sh publish_storage_index.qmd ${EXTRA[@]+"${EXTRA[@]}"} \
-        2>&1 | tee "$log" | grep -E "INFO|WARN|ERROR|Error|Output created|at [0-9a-f]{7}|msens" | sed 's/^/    /'
-      echo "    full log: $log"
-    fi ;;
+  index) echo "--- storage index: retired 2026-11-13 (the storage host lists folders); nothing to do ---" ;;
 esac
 
 echo "==> done $(date +%H:%M).  store: usa05=$(store_count usa05) global05=$(store_count global05) objects"

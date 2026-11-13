@@ -75,3 +75,13 @@ render loop; `APP_BUNDLE_S3=1` gates the push and every gate runs before the fir
 publish by reading the bucket (names in `boot.json`, COG URLs in a taxon shard, `app{}` +
 `Cache-Control: no-cache` on the manifest). See `CLAUDE.md` "The app-bundle publish" for the
 machine, the permission rule, and the pitfalls found on the first real publish (2026-09-25).
+
+## Browsing the published bucket
+
+The published atlas lives in the Ocean Metrics bucket behind `https://storage.oceanmetrics.io/` (a Cloudflare
+Worker over R2 since 2026-10-23). A folder URL (`.../marine-atlas/v11/tables/`) answers an HTML listing, or
+JSON with `Accept: application/json` / `?format=json` (`prefix`, `folders`, `objects[key,size,uploaded,etag]`,
+`cursor` for the next page of 1,000); `msens::storage_list()` pages it. Until 2026-11-13 the bucket was S3,
+which lists nothing anonymously, so `publish_storage_index.qmd` (now `old/`) wrote an `index.html` per directory
+and `storage.marinesensitivity.org` served them; that host is a 301 to the Ocean Metrics host now.
+

@@ -536,8 +536,9 @@ idempotent and keeps children in release order, `v7 v7b v8 v9`) and reading it b
 (`libs/app_reload.R` — public `:3838` AND preview `:3839`; three notebooks touched only the public
 `restart.txt`, so v7b's review-host app answered 500 until `DEPLOY_APPS=1` happened to run).
 `scripts/backfill_all.sh` then refreshes the **storage index** once per run (`index` stage; also after
-`all` and `manifest`). A RESTRICTED release gets no index pages by design — they appear when it becomes
-public. Opt-outs: `BACKFILL_NO_STAC=1`, `BACKFILL_NO_RELOAD=1`, `BACKFILL_NO_INDEX=1`. `VAR=value`
+`all` and `manifest`). The browsable index pages are retired (2026-11-13): the storage host `storage.oceanmetrics.io`, a Cloudflare
+Worker over R2, lists a folder itself (HTML, or JSON with `Accept: application/json`), restricted prefixes
+excepted; `publish_storage_index.qmd` is in `old/` and the `index` stage of `backfill_all.sh` does nothing. Opt-outs: `BACKFILL_NO_STAC=1`, `BACKFILL_NO_RELOAD=1`, `BACKFILL_NO_INDEX=1`. `VAR=value`
 arguments to `backfill_all.sh` are forwarded to every render (`V7_CELLMODEL_REDO=1`).
 
 Program-Area **geometry belongs to the zone-set vintage, not to a release**: the API reads
