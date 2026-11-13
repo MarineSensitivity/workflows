@@ -211,27 +211,28 @@ msens::report_table(tibble(
   caption = "released Parquet (V2/zstd/80MB)")
 ```
 
-## Sync data → S3
+## Publish data to the stores (om-publish)
 
 ```{r}
 #| label: s3
 #| eval: !expr do_stage
 
+# the one writer: om-publish (libs/om_publish.R; R2 then S3, never a delete, resumable: unchanged objects are skipped
+# by checksum, so a retried call picks up where a dropped connection left off). `del` is accepted for the callers'
+# sake and logged: om-publish never deletes, so a stale serve/model_cell/ partition of a renumbered mdl_id set is
+# pruned by the store gc (scripts/store_gc.R), not by the publish (R2 migration, step 5, 2026-11-13).
+source(here("libs/om_publish.R"))
 sync <- function(local, prefix, del = FALSE, tries = 4) {
   if (!dir_exists(local)) { log_warn("skip (missing): {local}"); return(invisible()) }
-  args <- c("s3", "sync", local, glue("{s3_ver}/{prefix}"), "--only-show-errors", "--no-progress")
-  if (del) args <- c(args, "--delete")   # prune stale S3 keys not present locally
-  # retry transient network errors: `aws s3 sync` is resumable (re-uploads only missing/changed),
-  # so retrying the same command picks up where a dropped connection left off.
+  if (del) log_warn("{prefix}: om-publish never deletes -- stale keys not present locally stay until the store gc prunes them")
+  pre <- glue("{sub('^s3://[^/]+/', '', s3_ver)}/{prefix}")
   for (i in seq_len(tries)) {
-    st <- system2("aws", args, stdout = TRUE, stderr = TRUE)
-    if (is.null(attr(st, "status")) || attr(st, "status") == 0) {
-      log_info("synced {path_file(local)} -> {s3_ver}/{prefix}{if (del) ' (--delete)' else ''}")
-      return(invisible())
-    }
-    log_warn("sync {prefix} attempt {i}/{tries} failed (transient?); retrying …")
+    ok <- tryCatch({ om_publish(local, pre, really = TRUE, what = prefix); TRUE }, error = function(e) {
+      if (grepl("exit 3", conditionMessage(e))) stop(e); log_warn("{conditionMessage(e)}"); FALSE })
+    if (ok) { log_info("published {path_file(local)} -> {pre} (both stores)"); return(invisible()) }
+    log_warn("publish {prefix} attempt {i}/{tries} failed (transient?); retrying ...")
   }
-  stop(paste(tail(st, 20), collapse = "\n"))
+  stop(glue("publish of {prefix} failed after {tries} attempts"))
 }
 # derived tables (incl native_asset, which the species-app native/model toggle reads) can be
 # pushed on their own via RELEASE_S3_TABLES, without the multi-GB serve/dist_merged cutover.
