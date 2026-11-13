@@ -459,8 +459,9 @@ on `mdl_key` (`msens::mdl_key_raw()` / `mdl_key_merged()`). Values live in a `va
 - **Every write to the public bucket goes through `libs/om_publish.R`** (`om_publish()`, a wrapper of the Ocean
   Metrics publisher `om-publish.sh`: R2 then S3, never a delete, dry run unless `really = TRUE`, content types from
   the extension, exit 3 rather than overwrite a content-hash-named key with other bytes; R2 migration decision 1,
-  2026-11-13). No notebook calls `aws s3 cp/sync` any more; the only `aws` left is `s3 rm` in the prune/gc scripts
-  and the S3-origin fallback of `msens::storage_list()`. The published atlas is READ from the storage host
+  2026-11-13). No notebook calls `aws s3 cp/sync` any more; `aws` remains for deletes (the prune/gc scripts, Ben's
+  go) and for S3-origin listings (`msens::storage_list()` on the origin, where the host's folder walk would be
+  thousands of requests). The published atlas is READ from the storage host
   `https://storage.oceanmetrics.io` (a Cloudflare Worker over R2; `storage.marinesensitivity.org` 301s there), and
   `repoint_storage_host.qmd` is how a release's manifest, bundle and pointer tables moved there.
 

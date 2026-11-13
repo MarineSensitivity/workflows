@@ -1955,11 +1955,8 @@ if (do_s3 && nrow(gate_push_block))
 
 s3_root <- "s3://oceanmetrics.io-public/marine-atlas"
 
-list_prefix <- function(prefix) {
-  out <- system2("aws", c("s3", "ls", shQuote(glue("{s3_root}/{prefix}")), "--recursive"),
-                stdout = TRUE, stderr = TRUE)
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0) character(0) else out
-}
+list_prefix <- function(prefix)   # the store listing (msens::storage_list: the host's JSON folder listing, or aws on the S3 origin)
+  tryCatch(msens::storage_list(glue("marine-atlas/{prefix}"))$key, error = function(e) character(0))
 
 push_one <- function(b) {
   if (!isTRUE(b$ok)) return(invisible(NULL))
@@ -1983,7 +1980,7 @@ push_one <- function(b) {
       app_bundle_assert_cell_model_keys(plan$keys, ver)          # exact shape, again, right before the write
       app_bundle_assert_prefix(plan$keys, ver, allow_cell_model = TRUE)  # whitelist, again
       source(here::here("libs/om_publish.R"))                # the one writer: om-publish (R2 then S3)
-      om_publish(plan$dir, glue("{sub('^s3://[^/]+/', '', s3_root)}/{ver}/serve/cell_model"), really = TRUE,
+      om_publish(plan$dir, glue("{s3_root}/{ver}/serve/cell_model"), really = TRUE,
                  what = glue("{ver} serve/cell_model"))
       cm_check <- app_bundle_head_check(paste0(base, "/", plan$keys))
       cm_bad   <- cm_check[is.na(cm_check$status) | cm_check$status != 200L, , drop = FALSE]
@@ -2031,21 +2028,21 @@ push_one <- function(b) {
   # om-publish stops this function at its first failed call, so boot.json is never written unless everything under it
   # already landed. Replaced the per-object `aws s3 cp` loop on 2026-11-13 (R2 migration, step 5).
   source(here::here("libs/om_publish.R"))
-  pre   <- sub("^s3://[^/]+/", "", s3_root)
   stage <- fs::path(tempfile("om_stage_")); trees <- fs::path(stage, c("tables", "json", "boot")); fs::dir_create(trees)
+  on.exit(if (fs::dir_exists(stage)) fs::dir_delete(stage), add = TRUE)
+  app_pre <- glue("{s3_root}/{ver}/app")   # the deepest prefix: om-publish's S3 leg lists the destination prefix to diff
   for (i in seq_along(files)) {
     is_json <- grepl("\\.json$", files[i])
     tree <- if (is_boot[i]) trees[3] else if (is_json) trees[2] else trees[1]
-    dst  <- fs::path(tree, keys[i]); fs::dir_create(fs::path_dir(dst))
+    dst  <- fs::path(tree, rels[i]); fs::dir_create(fs::path_dir(dst))
     if (is_json) { app_bundle_gzip_file(files[i], dst); app_bundle_assert_gzip_roundtrip(dst, files[i]) }
     else fs::file_copy(files[i], dst)
   }
-  om_publish(trees[1], pre, really = TRUE, what = glue("{ver} app bundle tables"))
-  om_publish(trees[2], pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+  om_publish(trees[1], app_pre, really = TRUE, what = glue("{ver} app bundle tables"))
+  om_publish(trees[2], app_pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
              what = glue("{ver} app bundle JSON"))
-  om_publish(trees[3], pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+  om_publish(trees[3], app_pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
              cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} boot.json"))
-  fs::dir_delete(stage)
 
   after <- list_prefix(glue("{ver}/app/"))
   log_info("{ver}/app/ AFTER push: {length(after)} object(s) ({length(after) - length(before)} new)")
@@ -2186,7 +2183,7 @@ push_manifest_one <- function(b) {
   app_bundle_assert_prefix(key, ver, allow_manifest = TRUE)     # whitelist: ONLY this exact key
 
   source(here::here("libs/om_publish.R"))                     # the one writer: om-publish (R2 then S3)
-  om_publish(b$patch_path, glue("{sub('^s3://[^/]+/', '', s3_root)}/{ver}"), really = TRUE, as = "manifest.json",
+  om_publish(b$patch_path, glue("{s3_root}/{ver}"), really = TRUE, as = "manifest.json",
              cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} manifest.json"))   # plain JSON, matching the live object
   log_info("{ver}: pushed {key} (cell_tile={st$cell_tile[1]}, cell_model_tile={st$cell_model_tile[1]})")
   invisible(key)

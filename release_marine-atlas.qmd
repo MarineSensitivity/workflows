@@ -224,8 +224,20 @@ msens::report_table(tibble(
 source(here("libs/om_publish.R"))
 sync <- function(local, prefix, del = FALSE, tries = 4) {
   if (!dir_exists(local)) { log_warn("skip (missing): {local}"); return(invisible()) }
-  if (del) log_warn("{prefix}: om-publish never deletes -- stale keys not present locally stay until the store gc prunes them")
-  pre <- glue("{sub('^s3://[^/]+/', '', s3_ver)}/{prefix}")
+  pre <- om_prefix(glue("{s3_ver}/{prefix}"))
+  if (del) {
+    # om-publish never deletes, and a stale key under this prefix (a serve/model_cell partition of a mdl_id that
+    # renumbered) would be served beside the new ones by the Hive glob. So the publish REFUSES while any exists; the
+    # removal is a reviewed `rclone delete` on both stores with Ben's go. The listing is the S3 origin's (one `aws s3 ls`
+    # through msens::storage_list); the host's folder walk would be one request per partition.
+    remote    <- tryCatch(msens::storage_list(glue("{pre}/"), base = "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public")$key,
+                          error = function(e) stop(glue("cannot list {pre}/ to check for stale keys: {conditionMessage(e)}")))
+    local_rel <- path_rel(dir_ls(local, recurse = TRUE, type = "file"), local)
+    stale     <- setdiff(sub(glue("^{pre}/"), "", remote), local_rel); stale <- stale[!grepl("^_history/", stale)]
+    if (length(stale)) stop(glue("{length(stale)} stale key(s) under {pre}/ absent locally (e.g. {stale[1]}): om-publish never ",
+                                 "deletes -- remove them (reviewed rclone delete on both stores) before publishing {prefix}/"))
+    log_info("{prefix}: no stale keys on the store ({length(remote)} remote, {length(local_rel)} local)")
+  }
   for (i in seq_len(tries)) {
     ok <- tryCatch({ om_publish(local, pre, really = TRUE, what = prefix); TRUE }, error = function(e) {
       if (grepl("exit 3", conditionMessage(e))) stop(e); log_warn("{conditionMessage(e)}"); FALSE })

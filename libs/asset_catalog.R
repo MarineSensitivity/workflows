@@ -62,7 +62,7 @@ catalog_sweep <- function(ver, urls, payload_hash = rep(NA_character_, length(ur
   # the one writer: om-publish (libs/om_publish.R; R2 then S3). The catalog is a MUTABLE pointer file at the atlas root
   # (two path segments: never edge-immutable): no-cache so a reader never holds a stale catalog, a history copy first
   source(here::here("libs/om_publish.R"))
-  om_publish(f_cat, sub("^s3://[^/]+/", "", bucket_root), really = TRUE, as = "assets.parquet",
+  om_publish(f_cat, bucket_root, really = TRUE, as = "assets.parquet",
              cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet")
   back <- msens::asset_catalog_read(base)                                   # read back what is PUBLISHED, not what was built
   stopifnot("catalog sweep: objects still missing from the published catalog" = !length(msens::asset_catalog_missing(back, urls)))

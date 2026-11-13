@@ -87,7 +87,7 @@ library(msens)
 stopifnot("needs msens >= 0.53.0 (asset_store_key, store_publish_gate)" = packageVersion("msens") >= "0.53.0")
 source(here("libs/paths.R"))
 source(here("libs/url_gate.R"))
-source(here("libs/app_bundle.R"))      # app_bundle_aws_retry(): one `aws` call, retried only when S3 never answered
+source(here("libs/app_bundle.R"))      # the bundle gates (gzip round-trip, prefix whitelist); uploads go through libs/om_publish.R
 
 dir_atlas  <- path.expand(glue("{dir_big_v}/marine-atlas"))
 merge_db   <- glue("{dir_atlas}/merge.duckdb")
@@ -987,7 +987,12 @@ if (do_s3 && nrow(up)) {
     d <- path(stage, up$key[i]); dir_create(path_dir(d))
     if (!isTRUE(suppressWarnings(file.link(up$file[i], d)))) file_copy(up$file[i], d)
   }
-  om_publish(stage, sub("^s3://[^/]+/", "", bucket_root), really = TRUE, what = glue("{ver}: {nrow(up)} store objects"))
+  # one call per class prefix (cog/global05, native/am, ...): om-publish's S3 leg lists the destination prefix to
+  # diff, so the deepest prefix keeps that to the class, not the whole atlas
+  for (cls_dir in unique(path_dir(up$key)))
+    om_publish(path(stage, cls_dir), glue("{bucket_root}/{cls_dir}"), really = TRUE,
+               what = glue("{ver}: {sum(path_dir(up$key) == cls_dir)} objects under {cls_dir}/"))
+  dir_delete(stage)
   have_s3 <- c(cog_store_index("global05"), native_store_index())
   missing <- up$key[!hash_of(up$key) %in% have_s3]
   stopifnot("objects missing from the store after upload" = length(missing) == 0)
@@ -997,7 +1002,7 @@ if (do_s3 && nrow(up)) {
   catalog  <- asset_catalog_add(catalog, new_rows)
   f_cat <- glue("{dir_as}/assets.parquet")
   asset_catalog_write(catalog, f_cat)
-  om_publish(f_cat, sub("^s3://[^/]+/", "", bucket_root), really = TRUE, as = "assets.parquet",
+  om_publish(f_cat, bucket_root, really = TRUE, as = "assets.parquet",
              cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet")
   log_info("catalog: +{length(attr(catalog, 'added'))} rows -> {nrow(catalog)} objects, pushed assets.parquet")
   catalog <- as_tibble(catalog)
@@ -1010,7 +1015,7 @@ if (do_s3 && nrow(up)) {
 #| label: gate
 
 url_gate(native_asset$asset_url, glue("{ver} native_asset (asset_url)"))
-listed <- if (do_s3) msens::storage_list(glue("{sub('^s3://[^/]+/', '', bucket_root)}/{ver}/"))$key else NULL   # the store listing (host JSON, or aws on the S3 origin)
+listed <- if (do_s3) msens::storage_list(glue("{bucket_root}/{ver}/"))$key else NULL   # the store listing (host JSON, or aws on the S3 origin)
 cat_gate <- if (do_s3 || !nrow(up)) catalog else                        # dry run: the catalog this run would have written
   as_tibble(asset_catalog_add(catalog, asset_catalog_rows(up$key, up$content_hash, up$enc, up$file, first_ver = ver)))
 g <- withCallingHandlers(
