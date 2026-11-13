@@ -437,8 +437,9 @@ In a publishing run the tree is the one the `stac` chunk just built; in a granul
 builds it here from the local `sdm.duckdb` (read-only; whether the release publishes
 `tables/native_asset.parquet` is asked of the bucket, as a client would). The tree is gated, rsynced
 whole, registered in the deployed root as uid 1000, and every file of it is read back through the
-public host byte-for-byte. `MS_VER=v8` (`libs/paths.R`) selects another mdl_key release — the legacy
-mdl_seq releases rebuild through `backfill_versions.qmd`. Added 2026-10-07 for the asset-store
+public host byte-for-byte. `MS_VER=v8` (`libs/paths.R`) selects another release; a legacy mdl_seq
+release (`MS_VER=v7`) rebuilds here too since 2026-11-13, its published `model_asset.parquet` supplying the
+example COGs (`backfill_versions.qmd` remains the path that first builds one). Added 2026-10-07 for the asset-store
 re-pointing, when the pointer table had moved but nothing else in the release had.
 
 ```{r}
@@ -455,14 +456,23 @@ if (!do_deploy_stac) {
     suppressWarnings(try(library(msens), silent = TRUE))
     source(here("../msens/R/stac.R"))                                       # the current generators, not a stale install
     cfg <- stac_cfg(ver); cfg$titiler_base <- titiler_v8
-    u_na   <- glue("{atlas_base_url()}/{ver}/tables/native_asset.parquet")
-    has_na <- tryCatch(httr2::request(u_na) |> httr2::req_method("HEAD") |>
-                         httr2::req_error(is_error = \(r) FALSE) |> httr2::req_perform() |>
-                         httr2::resp_status() == 200L, error = function(e) FALSE)
-    stopifnot("the release has not published tables/native_asset.parquet -- publish the tables first" = has_na)
+    head200 <- function(u) tryCatch(httr2::request(u) |> httr2::req_method("HEAD") |>
+                                      httr2::req_error(is_error = \(r) FALSE) |> httr2::req_perform() |>
+                                      httr2::resp_status() == 200L, error = function(e) FALSE)
+    has_na <- head200(glue("{atlas_base_url()}/{ver}/tables/native_asset.parquet"))
+    # a LEGACY release (`model` keyed by mdl_seq: v7, v7b, v7c) publishes tables/model_asset.parquet instead of (or
+    # beside) native_asset: its ds_key -> cog_url rows give each dataset Item its example COG, as backfill_versions.qmd
+    # passes them -- read from the PUBLISHED table, the local legacy sdm.duckdb has no asset table (2026-11-13)
+    u_ma <- glue("{atlas_base_url()}/{ver}/tables/model_asset.parquet")
+    model_asset <- if (head200(u_ma)) {
+      tf <- tempfile(fileext = ".parquet"); utils::download.file(u_ma, tf, mode = "wb", quiet = TRUE)
+      ct <- dbConnect(duckdb()); on.exit(dbDisconnect(ct, shutdown = TRUE), add = TRUE)
+      dbGetQuery(ct, glue("SELECT ds_key, cog_url FROM read_parquet('{tf}')"))
+    } else NULL
+    stopifnot("the release has published neither tables/native_asset.parquet nor tables/model_asset.parquet -- publish the tables first" = has_na || !is.null(model_asset))
     if (dir_exists(tree)) dir_delete(tree)                                  # a dropped dataset must not survive as a stale node
     con <- dbConnect(duckdb(sdm_db, read_only = TRUE))
-    stac_build(version = ver, dir_out = stac_dir, cfg = cfg, con = con, has_native_asset = has_na)
+    stac_build(version = ver, dir_out = stac_dir, cfg = cfg, con = con, model_asset = model_asset, has_native_asset = has_na)
     dbDisconnect(con, shutdown = TRUE)
   }
   stopifnot("no local STAC tree" = file_exists(glue("{tree}/collection.json")))
