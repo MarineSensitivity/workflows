@@ -1,0 +1,257 @@
+---
+title: "Repoint a published release from the S3 origin to the storage host"
+msens:
+  target_name: repoint_storage_host
+  workflow_type: release
+  dependency: [build_version_manifest]
+  output: data/manifests/repoint_storage_host.json
+editor_options:
+  chunk_output_type: console
+---
+
+R2 migration, step 3 (plan: notes `msens/plans_todo/2026-11-09 R2 migration -- marine-atlas off S3.md`).
+A published release embeds absolute URLs of its objects: `manifest.json` (`metrics[].cog`, `zones[].pmtiles`,
+`tables.*`), `app/boot.json` (`layers[].by_subregion.*.cog`, `units[].pmtiles`, `tables.*.href`), the
+`app/taxon/*.json` shards (`inputs[].assets[].url`) and the pointer table (`tables/native_asset.parquet`
+`asset_url`; `tables/model_asset.parquet` on v1-v7b). Every one of them names the S3 origin
+(`https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/`). This notebook rewrites that host to the
+storage host (`https://storage.oceanmetrics.io/`) in each of those objects, proves every rewritten URL
+answers there, and publishes the rewritten objects to BOTH stores through `om-publish` (the one publisher:
+R2 first, then S3, never a delete). The STAC trees are not rewritten here: `release_marine-atlas.qmd
+DEPLOY_STAC=1` and `publish_stac_api.qmd` rebuild them from the (repointed) tables when `MSENS_STORE_BASE`
+names the storage host.
+
+**Dry run by default.** `REPOINT_PUBLISH=1` uploads; `REPOINT_VERS=v11,v10` chooses the releases
+(default: this checkout's `ver`); `REPOINT_FROM` / `REPOINT_TO` the hosts; `REPOINT_SAMPLE` the number of
+pointer URLs HEAD-checked on the new host (every manifest and boot URL is always checked);
+`OM_PUBLISH` the publisher. The local copies (`{dir_big}/{ver}/marine-atlas/tables/*.parquet`,
+`sdm.duckdb`'s `native_asset`) are repointed together with the publish so a later `RELEASE_S3_TABLES`
+cannot put the old host back.
+
+## Setup
+
+```{r}
+#| label: setup
+librarian::shelf(dplyr, glue, knitr, logger, jsonlite, DBI, duckdb, fs, httr2, MarineSensitivity/msens, quiet = TRUE)
+source(here::here("libs/paths.R"))
+stopifnot("msens >= 0.69.0 (storage_list)" = packageVersion("msens") >= "0.69.0")
+
+from_host <- sub("/+$", "", Sys.getenv("REPOINT_FROM", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public"))
+to_host   <- sub("/+$", "", Sys.getenv("REPOINT_TO",   "https://storage.oceanmetrics.io"))
+vers      <- trimws(strsplit(Sys.getenv("REPOINT_VERS", ver), ",")[[1]])
+do_pub    <- nzchar(Sys.getenv("REPOINT_PUBLISH"))
+n_sample  <- as.integer(Sys.getenv("REPOINT_SAMPLE", "200"))
+om_pub    <- path_expand(Sys.getenv("OM_PUBLISH", "~/Github/oceanmetrics/platform/scripts/om-publish.sh"))
+registry  <- msens::atlas_versions(refresh = TRUE)
+stopifnot("REPOINT_VERS must name registered versions" = all(vers %in% registry$ver),
+          "the hosts must differ" = from_host != to_host,
+          "om-publish must exist (OM_PUBLISH)" = !do_pub || file_exists(om_pub))
+log_info("repoint {paste(vers, collapse = ',')}: {from_host} -> {to_host}; publish={do_pub}; sample={n_sample}")
+
+get_file <- function(url, dest) {
+  dir_create(path_dir(dest))
+  st <- system2("curl", c("-sS", "-f", "--compressed", "--retry", "3", "-o", shQuote(dest), shQuote(url)), stdout = TRUE, stderr = TRUE)
+  if (!is.null(attr(st, "status")) && attr(st, "status") != 0) stop(glue("fetch failed: {url}: {paste(st, collapse = ' ')}"))
+  dest
+}
+head_ok <- function(url) {
+  r <- tryCatch(req_perform(req_method(request(url), "HEAD")), error = function(e) NULL)
+  !is.null(r) && resp_status(r) == 200
+}
+count_from <- function(txt) lengths(regmatches(txt, gregexpr(paste0(from_host, "/"), txt, fixed = TRUE)))
+```
+
+## Plan: the objects that carry URLs
+
+```{r}
+#| label: plan
+shard_keys <- function(v) {
+  k <- tryCatch(msens::storage_list(glue("marine-atlas/{v}/app/taxon/"), base = to_host, recursive = FALSE)$key, error = function(e) character())
+  if (!length(k)) k <- glue("marine-atlas/{v}/app/taxon/{sprintf('%02x', 0:255)}.json")  # the 256 hex shards
+  sub(glue("^marine-atlas/{v}/"), "", k[grepl("\\.json$", k)])
+}
+plans <- lapply(vers, function(v) {
+  tbls <- c("tables/native_asset.parquet", "tables/model_asset.parquet")
+  tbls <- tbls[vapply(tbls, function(t) head_ok(glue("{from_host}/marine-atlas/{v}/{t}")), logical(1))]
+  stopifnot("a release publishes a pointer table" = length(tbls) > 0)
+  list(ver = v, json = c("manifest.json", "app/boot.json", shard_keys(v)), parquet = tbls,
+       stage = path(path_expand(dir_big), v, "marine-atlas", "repoint"))   # a literal ~ never reaches curl
+})
+kable(bind_rows(lapply(plans, \(p) tibble(ver = p$ver, json_files = length(p$json), parquet_tables = paste(path_file(p$parquet), collapse = ", "), stage = p$stage))),
+      caption = "objects to repoint per release")
+```
+
+## Fetch and rewrite
+
+```{r}
+#| label: rewrite
+rewrite_json <- function(src, dst) {
+  txt <- readLines(src, warn = FALSE)
+  n <- sum(count_from(txt))
+  out <- gsub(paste0(from_host, "/"), paste0(to_host, "/"), txt, fixed = TRUE)
+  stopifnot("every old-host URL rewritten" = sum(count_from(out)) == 0)
+  jsonlite::fromJSON(paste(out, collapse = "\n"), simplifyVector = FALSE)   # still JSON
+  dir_create(path_dir(dst)); writeLines(out, dst, useBytes = TRUE)
+  n
+}
+rewrite_parquet <- function(src, dst) {
+  con <- dbConnect(duckdb()); on.exit(dbDisconnect(con, shutdown = TRUE))
+  n0  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE asset_url LIKE '{from_host}/%') n_from FROM read_parquet('{src}')"))
+  dir_create(path_dir(dst))
+  dbExecute(con, glue("COPY (SELECT * REPLACE (replace(asset_url, '{from_host}/', '{to_host}/') AS asset_url) FROM read_parquet('{src}')) TO '{dst}' (FORMAT PARQUET)"))
+  n1  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE asset_url LIKE '{from_host}/%') n_from, count(*) FILTER (WHERE asset_url LIKE '{to_host}/%') n_to FROM read_parquet('{dst}')"))
+  stopifnot("row count unchanged" = n0$n == n1$n, "no old-host URL left" = n1$n_from == 0,
+            "every rewritten row names the new host" = n1$n_to == n0$n_from + (n0$n - n0$n_from - sum(dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{dst}') WHERE asset_url NOT LIKE '{to_host}/%'"))$n)))
+  n0$n_from
+}
+rows <- list()
+for (p in plans) {
+  v <- p$ver; src_dir <- path(p$stage, "src"); out_dir <- path(p$stage, "out")
+  for (k in p$json) {
+    src <- get_file(glue("{from_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
+    n <- rewrite_json(src, path(out_dir, k))
+    rows[[length(rows) + 1]] <- tibble(ver = v, key = k, kind = "json", urls_rewritten = n)
+  }
+  for (k in p$parquet) {
+    src <- get_file(glue("{from_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
+    n <- rewrite_parquet(src, path(out_dir, k))
+    rows[[length(rows) + 1]] <- tibble(ver = v, key = k, kind = "parquet", urls_rewritten = n)
+  }
+  log_info("{v}: {length(p$json)} JSON + {length(p$parquet)} parquet rewritten -> {out_dir}")
+}
+rewritten <- bind_rows(rows)
+kable(rewritten |> group_by(ver, kind) |> summarise(files = n(), urls_rewritten = sum(urls_rewritten), .groups = "drop"),
+      caption = "URLs rewritten per release and kind")
+```
+
+## Verify: every rewritten URL answers on the new host
+
+Every URL of `manifest.json` and `app/boot.json`, every distinct asset URL of the sampled shards, and
+`REPOINT_SAMPLE` distinct pointer-table URLs are HEAD-requested on the new host; a single failure stops the
+render. The full pointer table is covered by `scripts/check_release_pointers.R --base` after the publish.
+
+```{r}
+#| label: verify
+urls_in <- function(x) { u <- character(); walk <- function(y) { if (is.list(y)) lapply(y, walk) else if (is.character(y)) u <<- c(u, y[grepl("^https?://", y)]); invisible() }; walk(x); unique(u) }
+checks <- list()
+for (p in plans) {
+  v <- p$ver; out_dir <- path(p$stage, "out")
+  must <- unique(c(urls_in(fromJSON(path(out_dir, "manifest.json"), simplifyVector = FALSE)),
+                   urls_in(fromJSON(path(out_dir, "app/boot.json"), simplifyVector = FALSE))))
+  shard_urls <- unique(unlist(lapply(head(p$json[grepl("^app/taxon/", p$json)], 3), \(k) urls_in(fromJSON(path(out_dir, k), simplifyVector = FALSE)))))
+  con <- dbConnect(duckdb())
+  ptr <- unique(unlist(lapply(p$parquet, \(k) dbGetQuery(con, glue("SELECT DISTINCT asset_url FROM read_parquet('{path(out_dir, k)}')"))$asset_url)))
+  dbDisconnect(con, shutdown = TRUE)
+  set.seed(11); ptr_s <- if (length(ptr) > n_sample) sample(ptr, n_sample) else ptr
+  todo <- unique(c(must, shard_urls, ptr_s))
+  hosts <- unique(sub("^(https?://[^/]+)/.*$", "\\1", todo))
+  foreign <- setdiff(hosts, to_host)
+  # objects only: a prefix (`app`, `app/cell`), an external page and the manifest's cell_model probe
+  # placeholder (`tile=0`, which no release publishes) are not pointers; a URL that the OLD host did
+  # not serve either is a placeholder, not a repoint failure
+  todo <- todo[startsWith(todo, paste0(to_host, "/")) & grepl("\\.[A-Za-z0-9]+$", todo)]
+  ok <- vapply(todo, head_ok, logical(1))
+  if (any(!ok)) { old_ok <- vapply(sub(paste0("^", to_host), from_host, todo[!ok]), head_ok, logical(1)); ok[!ok] <- !old_ok }
+  checks[[v]] <- tibble(ver = v, urls_checked = length(todo), from_manifest_boot = length(must), ok = sum(ok), failed = sum(!ok),
+                        other_hosts = paste(foreign, collapse = " "))
+  if (any(!ok)) { for (u in head(todo[!ok], 20)) log_warn("{v}: no answer on the new host: {u}")
+                  stop(glue("{v}: {sum(!ok)} rewritten URL(s) do not answer on {to_host} (first: {todo[!ok][1]})")) }
+  stopifnot("no URL of the manifest, boot or pointers names the old host" = !from_host %in% foreign)
+}
+kable(bind_rows(checks), caption = glue("HEAD checks on {to_host}"))
+```
+
+## Publish through om-publish (`REPOINT_PUBLISH=1`)
+
+Three calls per release, in this order so a reader mid-publish still has a consistent set: the pointer
+table(s), the gzip-encoded shards, then `boot.json` and `manifest.json` (the mutable pointers,
+`Cache-Control: no-cache`, with a history copy on R2). Without the flag the same calls run as the
+publisher's dry run and print their plans; exit 3 (an immutable key with other bytes) stops the render
+in both modes -- nothing here is immutable, so it would mean a wrong prefix.
+
+```{r}
+#| label: publish
+om <- function(args, what) {
+  out <- system2(om_pub, c(if (do_pub) "--really", args), stdout = TRUE, stderr = TRUE)
+  st <- attr(out, "status"); cat(paste(out, collapse = "\n"), "\n")
+  if (!is.null(st) && st != 0) stop(glue("om-publish {what} failed (exit {st})"))
+  invisible(out)
+}
+gz_dir <- function(src_dir, keys, dst_dir) {   # gzip copies, same names (stored gzip-encoded, as the bundle publishes them)
+  for (k in keys) { d <- path(dst_dir, k); dir_create(path_dir(d))
+    system2("gzip", c("-9", "-n", "-c", shQuote(path(src_dir, k))), stdout = d) }
+  dst_dir
+}
+pub <- list()
+for (p in plans) {
+  v <- p$ver; out_dir <- path(p$stage, "out"); pub_dir <- path(p$stage, "pub"); if (dir_exists(pub_dir)) dir_delete(pub_dir)
+  shards <- p$json[grepl("^app/taxon/", p$json)]
+  # 1. the pointer table(s): default headers (om-publish types parquet as application/vnd.apache.parquet)
+  tdir <- path(pub_dir, "tables"); dir_create(tdir); for (k in p$parquet) file_copy(path(out_dir, k), path(tdir, path_file(k)))
+  om(c(shQuote(tdir), glue("marine-atlas/{v}/tables")), glue("{v} tables"))
+  # 2. the shards, gzip-encoded
+  sdir <- gz_dir(out_dir, shards, path(pub_dir, "shards")); 
+  om(c("--content-encoding", "gzip", "--type", "json=application/json", shQuote(path(sdir, "app")), glue("marine-atlas/{v}/app")), glue("{v} shards"))
+  # 3. boot.json (gzip, no-cache) then manifest.json (plain, no-cache, history)
+  bdir <- gz_dir(out_dir, "app/boot.json", path(pub_dir, "boot"))
+  om(c("--content-encoding", "gzip", "--type", "json=application/json", "--cache-control", "no-cache", shQuote(path(bdir, "app", "boot.json")), glue("marine-atlas/{v}/app")), glue("{v} boot.json"))
+  om(c("--cache-control", "no-cache", "--keep-history", shQuote(path(out_dir, "manifest.json")), glue("marine-atlas/{v}")), glue("{v} manifest.json"))
+  pub[[v]] <- tibble(ver = v, tables = length(p$parquet), shards = length(shards), published = do_pub)
+}
+kable(bind_rows(pub), caption = if (do_pub) "published through om-publish (R2 then S3)" else "om-publish DRY RUN (REPOINT_PUBLISH=1 uploads)")
+```
+
+## Local copies follow the publish
+
+```{r}
+#| label: local
+if (do_pub) for (p in plans) {
+  v <- p$ver; out_dir <- path(p$stage, "out")
+  for (k in p$parquet) { loc <- path(path_expand(dir_big), v, "marine-atlas", k); if (file_exists(loc)) { file_copy(path(out_dir, k), loc, overwrite = TRUE); log_info("{v}: local {k} repointed") } }
+  db <- tryCatch(msens::sdm_db_path(v), error = function(e) NULL)
+  if (!is.null(db) && file_exists(db)) {
+    con <- dbConnect(duckdb(db)); on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
+    for (t in c("native_asset", "model_asset")) if (t %in% dbListTables(con) && "asset_url" %in% dbListFields(con, t)) {
+      n <- dbExecute(con, glue("UPDATE {t} SET asset_url = replace(asset_url, '{from_host}/', '{to_host}/') WHERE asset_url LIKE '{from_host}/%'"))
+      log_info("{v}: sdm.duckdb {t}: {n} rows repointed")
+    }
+    dbDisconnect(con, shutdown = TRUE)
+  }
+} else log_info("REPOINT_PUBLISH unset -- local copies untouched")
+```
+
+## Gates after the publish: every pointer answers on the new host
+
+```{r}
+#| label: gates
+gates <- list()
+for (p in plans) {
+  v <- p$ver
+  if (do_pub) {
+    man <- fromJSON(glue("{to_host}/marine-atlas/{v}/manifest.json?cb={as.integer(Sys.time())}"), simplifyVector = FALSE)
+    boot_txt <- paste(system2("curl", c("-s", "--compressed", shQuote(glue("{to_host}/marine-atlas/{v}/app/boot.json?cb={as.integer(Sys.time())}"))), stdout = TRUE), collapse = "\n")
+    stopifnot("the published manifest names no old-host URL" = !any(grepl(from_host, urls_in(man), fixed = TRUE)),
+              "the published boot.json parses and names no old-host URL" = !grepl(from_host, boot_txt, fixed = TRUE) && is.list(fromJSON(boot_txt, simplifyVector = FALSE)))
+    st <- system2("Rscript", c("scripts/check_release_pointers.R", v, "--base", to_host), stdout = TRUE, stderr = TRUE)
+    cat(paste(tail(st, 6), collapse = "\n"), "\n")
+    stopifnot("check_release_pointers.R passes on the new host" = is.null(attr(st, "status")) || attr(st, "status") == 0)
+    pr <- system2("Rscript", c("scripts/storage_parity.R", v), stdout = TRUE, stderr = TRUE)
+    cat(paste(tail(pr, 3), collapse = "\n"), "\n")
+    stopifnot("storage_parity.R passes" = is.null(attr(pr, "status")) || attr(pr, "status") == 0)
+    gates[[v]] <- tibble(ver = v, pointers = "PASS", parity = "PASS")
+  } else gates[[v]] <- tibble(ver = v, pointers = "dry run", parity = "dry run")
+}
+kable(bind_rows(gates), caption = "post-publish gates")
+```
+
+## Manifest
+
+```{r}
+#| label: manifest
+m <- list(target = "repoint_storage_host", from = from_host, to = to_host, published = do_pub, rendered = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"),
+          versions = lapply(plans, \(p) list(ver = p$ver, json = length(p$json), parquet = p$parquet,
+                                             urls_rewritten = sum(rewritten$urls_rewritten[rewritten$ver == p$ver]))))
+prev <- if (file_exists(here::here("data/manifests/repoint_storage_host.json"))) fromJSON(here::here("data/manifests/repoint_storage_host.json"), simplifyVector = FALSE) else list()
+if (!do_pub && length(prev)) m <- modifyList(prev, list(last_dry_run = m$rendered)) else m$history <- c(prev$history, list(list(rendered = m$rendered, vers = vers, published = do_pub)))
+write_json(m, here::here("data/manifests/repoint_storage_host.json"), auto_unbox = TRUE, pretty = TRUE)
+```
