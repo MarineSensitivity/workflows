@@ -1982,11 +1982,9 @@ push_one <- function(b) {
       plan <- app_bundle_cell_model_plan(ver, dir_derived)
       app_bundle_assert_cell_model_keys(plan$keys, ver)          # exact shape, again, right before the write
       app_bundle_assert_prefix(plan$keys, ver, allow_cell_model = TRUE)  # whitelist, again
-      cm_out <- system2("aws", c("s3", "sync", shQuote(plan$dir),
-                                 shQuote(glue("{s3_root}/{ver}/serve/cell_model")), "--only-show-errors"),
-                        stdout = TRUE, stderr = TRUE)
-      if (!is.null(attr(cm_out, "status")) && attr(cm_out, "status") != 0)
-        stop(glue("aws s3 sync failed for {ver}/serve/cell_model/: {paste(cm_out, collapse = '\n')}"))
+      source(here::here("libs/om_publish.R"))                # the one writer: om-publish (R2 then S3)
+      om_publish(plan$dir, glue("{sub('^s3://[^/]+/', '', s3_root)}/{ver}/serve/cell_model"), really = TRUE,
+                 what = glue("{ver} serve/cell_model"))
       cm_check <- app_bundle_head_check(paste0(base, "/", plan$keys))
       cm_bad   <- cm_check[is.na(cm_check$status) | cm_check$status != 200L, , drop = FALSE]
       if (nrow(cm_bad))
@@ -2027,31 +2025,27 @@ push_one <- function(b) {
   # now that it syncs FIRST) already landed.
   is_boot <- rels == "boot.json"
   stopifnot("exactly one boot.json must be in this version's written bundle" = sum(is_boot) == 1)
-  upload_order <- c(which(!is_boot), which(is_boot))
-
-  for (i in upload_order) {
+  # the one writer: om-publish (libs/om_publish.R; R2 then S3), from staging trees that mirror the keys -- JSON gzipped
+  # byte-safe under its own name (round-trip asserted, as before), everything else copied. Three calls keep the ordering
+  # guarantee above: the tables, then every JSON shard, then boot.json alone (gzip, no-cache, a history copy first).
+  # om-publish stops this function at its first failed call, so boot.json is never written unless everything under it
+  # already landed. Replaced the per-object `aws s3 cp` loop on 2026-11-13 (R2 migration, step 5).
+  source(here::here("libs/om_publish.R"))
+  pre   <- sub("^s3://[^/]+/", "", s3_root)
+  stage <- fs::path(tempfile("om_stage_")); trees <- fs::path(stage, c("tables", "json", "boot")); fs::dir_create(trees)
+  for (i in seq_along(files)) {
     is_json <- grepl("\\.json$", files[i])
-    src <- files[i]
-    if (is_json) {
-      gz <- tempfile(fileext = ".gz")
-      app_bundle_gzip_file(files[i], gz)                    # byte-safe, never readLines()
-      app_bundle_assert_gzip_roundtrip(gz, files[i])         # proves upload bytes == validated bytes
-      src <- gz
-    }
-    # round 7 (item 3): boot.json is a MUTABLE cache-invalidation pointer
-    # (its own bytes change what `built_at`/digests every OTHER object is
-    # keyed under), never content-addressed, so it gets `no-cache` too --
-    # the same convention `backfill_versions.qmd`/`build_version_manifest.qmd`
-    # already apply to manifest.json
-    args <- c("s3", "cp", shQuote(src), shQuote(glue("{s3_root}/{keys[i]}")),
-              if (is_json) c("--content-type", shQuote("application/json"),
-                             "--content-encoding", "gzip"),
-              if (is_boot[i]) c("--cache-control", shQuote("no-cache")))
-    out <- app_bundle_aws_retry(args)                      # a dropped connection is retried; an answer from S3 is not
-    if (!is.null(attr(out, "status")) && attr(out, "status") != 0)
-      stop(glue("aws s3 cp failed for {keys[i]}: {paste(out, collapse = '\n')}"))
-    if (is_json) unlink(src)
+    tree <- if (is_boot[i]) trees[3] else if (is_json) trees[2] else trees[1]
+    dst  <- fs::path(tree, keys[i]); fs::dir_create(fs::path_dir(dst))
+    if (is_json) { app_bundle_gzip_file(files[i], dst); app_bundle_assert_gzip_roundtrip(dst, files[i]) }
+    else fs::file_copy(files[i], dst)
   }
+  om_publish(trees[1], pre, really = TRUE, what = glue("{ver} app bundle tables"))
+  om_publish(trees[2], pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+             what = glue("{ver} app bundle JSON"))
+  om_publish(trees[3], pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+             cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} boot.json"))
+  fs::dir_delete(stage)
 
   after <- list_prefix(glue("{ver}/app/"))
   log_info("{ver}/app/ AFTER push: {length(after)} object(s) ({length(after) - length(before)} new)")
@@ -2191,12 +2185,9 @@ push_manifest_one <- function(b) {
   key <- sprintf("%s/manifest.json", ver)
   app_bundle_assert_prefix(key, ver, allow_manifest = TRUE)     # whitelist: ONLY this exact key
 
-  args <- c("s3", "cp", shQuote(b$patch_path), shQuote(glue("{s3_root}/{key}")),
-            "--content-type", shQuote("application/json"),      # plain JSON, matching the live object
-            "--cache-control", shQuote("no-cache"))
-  out <- app_bundle_aws_retry(args)
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0)
-    stop(glue("aws s3 cp failed for {key}: {paste(out, collapse = '\n')}"))
+  source(here::here("libs/om_publish.R"))                     # the one writer: om-publish (R2 then S3)
+  om_publish(b$patch_path, glue("{sub('^s3://[^/]+/', '', s3_root)}/{ver}"), really = TRUE, as = "manifest.json",
+             cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} manifest.json"))   # plain JSON, matching the live object
   log_info("{ver}: pushed {key} (cell_tile={st$cell_tile[1]}, cell_model_tile={st$cell_model_tile[1]})")
   invisible(key)
 }

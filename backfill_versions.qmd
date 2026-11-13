@@ -537,33 +537,24 @@ cat(glue("{bver}: id_field={mfst$id_field} grid={mfst$grid_id} tables={length(mf
 # The container gained `aws` before it gained credentials, and a credential-less
 # CLI fails at the publish step AFTER the expensive build, which is the worst
 # place to find out.
-has_aws <- nzchar(Sys.which("aws")) &&
-  identical(0L, suppressWarnings(system2("aws", c("sts", "get-caller-identity"),
-                                         stdout = FALSE, stderr = FALSE)))
-do_s3   <- Sys.getenv("BACKFILL_NO_S3") == "" && has_aws
-if (!has_aws)
-  log_warn(paste0("no `aws` in this container - staged locally. Publish from the HOST:\n",
-                  "  aws s3 sync {dir_tbl} {s3_atlas}/{bver}/tables\n",
-                  "  aws s3 cp {f_mfst} {s3_atlas}/{bver}/manifest.json ",
-                  "--content-type application/json --cache-control no-cache"))
+# the one writer is om-publish (libs/om_publish.R; R2 then S3): installed on the publish machines, not in the
+# container -- a render without it stages locally and says so BEFORE the expensive build, not after
+source(here::here("libs/om_publish.R"))
+has_om  <- tryCatch({ om_publish_bin(); TRUE }, error = function(e) FALSE)
+do_s3   <- Sys.getenv("BACKFILL_NO_S3") == "" && has_om
+if (!has_om)
+  log_warn(paste0("no om-publish here (OM_PUBLISH) - staged locally. Publish from a machine that has it:\n",
+                  "  om_publish('{dir_tbl}', 'marine-atlas/{bver}/tables', really = TRUE)\n",
+                  "  om_publish('{f_mfst}', 'marine-atlas/{bver}', really = TRUE, cache_control = 'no-cache', keep_history = TRUE)"))
 if (do_s3) {
-  s3_ver <- glue("{s3_atlas}/{bver}")
-  push <- function(src, dst, ct = NULL) {
-    a <- c("s3", "sync", shQuote(src), shQuote(dst),
-           if (!is.null(ct)) c("--content-type", shQuote(ct)),
-           "--only-show-errors", "--no-progress")
-    o <- system2("aws", a, stdout = TRUE, stderr = TRUE)
-    if (!is.null(attr(o, "status")) && attr(o, "status") != 0)
-      stop(glue("aws s3 sync {src} failed: "), paste(o, collapse = "\n"))
-  }
-  push(dir_tbl, glue("{s3_ver}/tables"))
+  pre <- sub("^s3://[^/]+/", "", s3_atlas)
+  om_publish(dir_tbl, glue("{pre}/{bver}/tables"), really = TRUE, what = glue("{bver} tables"))
   # the manifest is a MUTABLE pointer: a cached copy advertises capabilities the
-  # release no longer has
-  system2("aws", c("s3", "cp", shQuote(f_mfst), shQuote(glue("{s3_ver}/manifest.json")),
-                   "--content-type", shQuote("application/json"),
-                   "--cache-control", shQuote("no-cache"), "--only-show-errors"))
+  # release no longer has -- no-cache, and a history copy before each overwrite
+  om_publish(f_mfst, glue("{pre}/{bver}"), really = TRUE, as = "manifest.json", cache_control = "no-cache",
+             keep_history = TRUE, what = glue("{bver} manifest.json"))
   if (do_cogs && dir.exists(dir_cog))
-    push(dir_cog, glue("{s3_atlas}/cog/{grid_id}"))
+    om_publish(dir_cog, glue("{pre}/cog/{grid_id}"), really = TRUE, include = "*.tif", what = glue("{bver} model COGs"))
 
   # verify by READING BACK through the public URL, as the app would
   got <- msens::atlas_manifest(bver, refresh = TRUE)

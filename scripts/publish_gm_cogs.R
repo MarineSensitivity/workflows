@@ -31,7 +31,8 @@ log_info("wrote {nrow(reg)} gm COGs -> {dir_cog}")
 
 # upload to public S3 (native/gm)
 if (nzchar(Sys.getenv("GM_COG_S3", unset = "1"))) {
-  system2("aws", c("s3", "sync", dir_cog, s3_dst, "--only-show-errors", "--no-progress"))
-  log_info("synced {dir_cog} -> {s3_dst}")
+  source(here::here("libs/om_publish.R"))                               # the one writer: om-publish (R2 then S3)
+  om_publish(dir_cog, sub("^s3://[^/]+/", "", s3_dst), really = TRUE, include = "*.tif", what = "gm COGs")
+  log_info("published {dir_cog} -> {sub('^s3://[^/]+/', '', s3_dst)} on both stores")
 }
 cat(glue("DONE: {nrow(reg)} gm annual COGs published\n"))

@@ -56,8 +56,9 @@ say("deleted %d objects from s3://%s/%s/", length(gone), bucket, root)
 cat1 <- cat0[!cat0$key %in% gone, , drop = FALSE]
 f_new <- file.path(dir_as, "assets.parquet")                        # the local copy publish_native.qmd pushes from
 asset_catalog_write(cat1, f_new)
-rc <- system2("aws", c("s3", "cp", shQuote(f_new), shQuote(glue("s3://{bucket}/{root}/assets.parquet")), "--only-show-errors"))
-if (!identical(as.integer(rc), 0L)) stop("pushing the rewritten catalog failed -- the objects are gone but the catalog still lists them: rerun")
+source(here::here("libs/om_publish.R"))                                 # the one writer: om-publish (R2 then S3)
+tryCatch(om_publish(f_new, root, really = TRUE, as = "assets.parquet", cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet"),
+         error = function(e) stop("pushing the rewritten catalog failed -- the objects are gone but the catalog still lists them: rerun (", conditionMessage(e), ")"))
 say("catalog: %d -> %d rows, pushed assets.parquet", nrow(cat0), nrow(cat1))
 # read back, as a client would
 cat2 <- asset_catalog_read(base)
