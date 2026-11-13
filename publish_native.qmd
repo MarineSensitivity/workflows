@@ -977,13 +977,17 @@ if (do_s3 && nrow(up)) {
   if (length(clash)) stop(sprintf("%d object(s) exist on S3 but not in the catalog (e.g. %s): the store was written outside the catalog; reconcile first (scripts/verify_asset_store.R)",
                                   length(clash), clash[1]), call. = FALSE)
   t0 <- Sys.time()
+  # the one writer: om-publish (libs/om_publish.R; R2 then S3, never a delete). The new objects are hard-linked into a
+  # staging tree that mirrors their keys ({stage}/<key>) and ONE call publishes the tree under marine-atlas/: content
+  # types from the extension (image/tiff, application/vnd.pmtiles), a content-hash-named key with other bytes refused
+  # (exit 3) instead of overwritten. Replaced the per-object `aws s3 cp` loop on 2026-11-13 (R2 migration, step 5).
+  source(here::here("libs/om_publish.R"))
+  stage <- path(dir_as, "om_stage"); if (dir_exists(stage)) dir_delete(stage)
   for (i in seq_len(nrow(up))) {
-    ct  <- if (endsWith(up$key[i], ".tif")) "image/tiff" else "binary/octet-stream"
-    out <- app_bundle_aws_retry(c("s3", "cp", shQuote(up$file[i]), shQuote(glue("{bucket_root}/{up$key[i]}")),
-                                  "--content-type", ct, "--only-show-errors"))
-    if (!is.null(attr(out, "status")) && attr(out, "status") != 0) stop(sprintf("upload failed for %s: %s", up$key[i], paste(out, collapse = " ")), call. = FALSE)
-    if (i %% 500 == 0) log_info("uploaded {i}/{nrow(up)} ({round(as.numeric(Sys.time() - t0, units = 'mins'), 1)} min)")
+    d <- path(stage, up$key[i]); dir_create(path_dir(d))
+    if (!isTRUE(suppressWarnings(file.link(up$file[i], d)))) file_copy(up$file[i], d)
   }
+  om_publish(stage, sub("^s3://[^/]+/", "", bucket_root), really = TRUE, what = glue("{ver}: {nrow(up)} store objects"))
   have_s3 <- c(cog_store_index("global05"), native_store_index())
   missing <- up$key[!hash_of(up$key) %in% have_s3]
   stopifnot("objects missing from the store after upload" = length(missing) == 0)
@@ -993,9 +997,8 @@ if (do_s3 && nrow(up)) {
   catalog  <- asset_catalog_add(catalog, new_rows)
   f_cat <- glue("{dir_as}/assets.parquet")
   asset_catalog_write(catalog, f_cat)
-  out <- app_bundle_aws_retry(c("s3", "cp", shQuote(f_cat), shQuote(glue("{bucket_root}/assets.parquet")),
-                                "--content-type", "application/octet-stream", "--only-show-errors"))
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0) stop(paste(out, collapse = "\n"))
+  om_publish(f_cat, sub("^s3://[^/]+/", "", bucket_root), really = TRUE, as = "assets.parquet",
+             cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet")
   log_info("catalog: +{length(attr(catalog, 'added'))} rows -> {nrow(catalog)} objects, pushed assets.parquet")
   catalog <- as_tibble(catalog)
 } else if (nrow(up)) log_info("NATIVE_NO_S3: nothing uploaded; {nrow(up)} objects staged under {dir_store}")
@@ -1007,10 +1010,7 @@ if (do_s3 && nrow(up)) {
 #| label: gate
 
 url_gate(native_asset$asset_url, glue("{ver} native_asset (asset_url)"))
-listed <- if (do_s3) {
-  o <- suppressWarnings(system2("aws", c("s3", "ls", "--recursive", shQuote(glue("{bucket_root}/{ver}/"))), stdout = TRUE, stderr = TRUE))
-  sub("^.*\\s+", "", o[nzchar(o)])
-} else NULL
+listed <- if (do_s3) msens::storage_list(glue("{sub('^s3://[^/]+/', '', bucket_root)}/{ver}/"))$key else NULL   # the store listing (host JSON, or aws on the S3 origin)
 cat_gate <- if (do_s3 || !nrow(up)) catalog else                        # dry run: the catalog this run would have written
   as_tibble(asset_catalog_add(catalog, asset_catalog_rows(up$key, up$content_hash, up$enc, up$file, first_ver = ver)))
 g <- withCallingHandlers(

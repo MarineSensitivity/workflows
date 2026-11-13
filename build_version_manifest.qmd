@@ -217,12 +217,11 @@ boot_status <- tryCatch(httr2::resp_status(httr2::req_perform(httr2::req_error(
   is_error = function(resp) FALSE))), error = function(e) NA_integer_)
 # the `cell` probe must HEAD a tile that EXISTS: tiles are written only where the release has cells, so
 # msens's default `tile=0` answers 404 for every release (round 4's lesson in build_app_bundle.qmd) --
-# take the first published tile key from the bucket listing, as the bundle notebook does
+# take the first published tile key from the store listing (msens::storage_list: the storage host's JSON folder
+# listing, or `aws s3 ls` on the S3 origin), as the bundle notebook does
 first_cell_tile <- function() {
-  out <- suppressWarnings(system2("aws", c("s3api", "list-objects-v2", "--bucket", "oceanmetrics.io-public",
-    "--prefix", shQuote(glue("marine-atlas/{ver}/app/cell/tile=")), "--max-keys", "1", "--query", "Contents[0].Key", "--output", "text"),
-    stdout = TRUE, stderr = FALSE))
-  m <- regmatches(out, regexpr("tile=[0-9]+", out))
+  keys <- tryCatch(msens::storage_list(glue("marine-atlas/{ver}/app/cell/"), recursive = TRUE)$key, error = function(e) character())
+  m <- regmatches(keys, regexpr("tile=[0-9]+", keys))
   if (length(m)) sub("tile=", "", m[1]) else NULL
 }
 app_block <- if (isTRUE(boot_status %in% c(200L, 206L))) {
@@ -330,33 +329,23 @@ if (promote) {
 }
 ```
 
-## Publish to S3
+## Publish to the stores (om-publish)
 
 ```{r}
 #| label: s3
 
 if (do_s3) {
-  # system2() runs the command through a shell, so unquoted glob patterns are
-  # expanded by the shell against the CWD before aws ever sees them (an
-  # unquoted `--exclude *` becomes the entire repo listing). shQuote them, and
-  # expand `~` ourselves since the CLI does not.
-  # MANIFEST_REGISTRY_ONLY=1 pushes the registry and NOTHING else: `*.json` would also
-  # sync whatever {ver}/manifest.json an earlier run left staged here, i.e. re-publish a
-  # stale manifest as a side effect of registering a version; and latest.txt goes only
-  # under PROMOTE_LATEST=1, so a leftover local copy cannot move the default
+  # the one writer: om-publish (libs/om_publish.R; R2 then S3, never a delete). MANIFEST_REGISTRY_ONLY=1 pushes the
+  # registry and NOTHING else: `*.json` would also publish whatever {ver}/manifest.json an earlier run left staged here,
+  # i.e. re-publish a stale manifest as a side effect of registering a version; and latest.txt goes only under
+  # PROMOTE_LATEST=1, so a leftover local copy cannot move the default. These are MUTABLE pointers: no-cache (a CDN or
+  # browser would hold a stale registry long after a promotion), a history copy before each overwrite, and the registry
+  # files LAST so a reader never follows versions.json to a manifest that is not there yet.
+  source(here::here("libs/om_publish.R"))
   inc <- if (registry_only) c("versions.json", if (promote) "latest.txt") else c("*.json", "latest.txt")
-  args <- c("s3", "sync", shQuote(path.expand(dir_reg)), shQuote(s3_root),
-            "--exclude", shQuote("*"),
-            as.vector(rbind("--include", shQuote(inc))),
-            "--content-type", shQuote("application/json"),
-            # these three are MUTABLE pointers; S3 has no default cache-control but
-            # CDNs and browsers will happily hold a stale registry, which shows the
-            # wrong version list long after a promotion
-            "--cache-control", shQuote("no-cache"),
-            "--only-show-errors", "--no-progress")
-  out <- system2("aws", args, stdout = TRUE, stderr = TRUE)
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0)
-    stop("aws s3 sync failed: ", paste(out, collapse = "\n"))
+  om_publish(dir_reg, sub("^s3://[^/]+/", "", s3_root), really = TRUE, include = inc,
+             last = c("versions.json", "latest.txt"), cache_control = "no-cache", keep_history = TRUE,
+             what = "registry + manifest")
 
   # verify by READING BACK through the public URL, not by trusting the exit
   # status — a zero exit has already proved not to mean the objects are there
