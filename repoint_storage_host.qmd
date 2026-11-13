@@ -59,6 +59,11 @@ head_ok <- function(url) {
   !is.null(r) && resp_status(r) == 200
 }
 count_from <- function(txt) lengths(regmatches(txt, gregexpr(paste0(from_host, "/"), txt, fixed = TRUE)))
+ptr_col <- function(con, src) {   # the pointer column: native_asset carries asset_url, model_asset (v1-v7b) cog_url
+  cols <- dbGetQuery(con, glue("DESCRIBE SELECT * FROM read_parquet('{src}')"))$column_name
+  col  <- intersect(c("asset_url", "cog_url"), cols)
+  stopifnot("a pointer table carries asset_url or cog_url" = length(col) > 0); col[1]
+}
 ```
 
 ## Plan: the objects that carry URLs
@@ -96,12 +101,13 @@ rewrite_json <- function(src, dst) {
 }
 rewrite_parquet <- function(src, dst) {
   con <- dbConnect(duckdb()); on.exit(dbDisconnect(con, shutdown = TRUE))
-  n0  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE asset_url LIKE '{from_host}/%') n_from FROM read_parquet('{src}')"))
+  col <- ptr_col(con, src)
+  n0  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE {col} LIKE '{from_host}/%') n_from FROM read_parquet('{src}')"))
   dir_create(path_dir(dst))
-  dbExecute(con, glue("COPY (SELECT * REPLACE (replace(asset_url, '{from_host}/', '{to_host}/') AS asset_url) FROM read_parquet('{src}')) TO '{dst}' (FORMAT PARQUET)"))
-  n1  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE asset_url LIKE '{from_host}/%') n_from, count(*) FILTER (WHERE asset_url LIKE '{to_host}/%') n_to FROM read_parquet('{dst}')"))
+  dbExecute(con, glue("COPY (SELECT * REPLACE (replace({col}, '{from_host}/', '{to_host}/') AS {col}) FROM read_parquet('{src}')) TO '{dst}' (FORMAT PARQUET)"))
+  n1  <- dbGetQuery(con, glue("SELECT count(*) n, count(*) FILTER (WHERE {col} LIKE '{from_host}/%') n_from, count(*) FILTER (WHERE {col} LIKE '{to_host}/%') n_to FROM read_parquet('{dst}')"))
   stopifnot("row count unchanged" = n0$n == n1$n, "no old-host URL left" = n1$n_from == 0,
-            "every rewritten row names the new host" = n1$n_to == n0$n_from + (n0$n - n0$n_from - sum(dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{dst}') WHERE asset_url NOT LIKE '{to_host}/%'"))$n)))
+            "every rewritten row names the new host" = n1$n_to == n0$n_from + (n0$n - n0$n_from - sum(dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{dst}') WHERE {col} NOT LIKE '{to_host}/%'"))$n)))
   n0$n_from
 }
 rows <- list()
@@ -140,7 +146,7 @@ for (p in plans) {
                    urls_in(fromJSON(path(out_dir, "app/boot.json"), simplifyVector = FALSE))))
   shard_urls <- unique(unlist(lapply(head(p$json[grepl("^app/taxon/", p$json)], 3), \(k) urls_in(fromJSON(path(out_dir, k), simplifyVector = FALSE)))))
   con <- dbConnect(duckdb())
-  ptr <- unique(unlist(lapply(p$parquet, \(k) dbGetQuery(con, glue("SELECT DISTINCT asset_url FROM read_parquet('{path(out_dir, k)}')"))$asset_url)))
+  ptr <- unique(unlist(lapply(p$parquet, \(k) dbGetQuery(con, glue("SELECT DISTINCT {ptr_col(con, path(out_dir, k))} AS asset_url FROM read_parquet('{path(out_dir, k)}')"))$asset_url)))
   dbDisconnect(con, shutdown = TRUE)
   set.seed(11); ptr_s <- if (length(ptr) > n_sample) sample(ptr, n_sample) else ptr
   todo <- unique(c(must, shard_urls, ptr_s))
@@ -211,9 +217,9 @@ if (do_pub) for (p in plans) {
   db <- tryCatch(msens::sdm_db_path(v), error = function(e) NULL)
   if (!is.null(db) && file_exists(db)) {
     con <- dbConnect(duckdb(db)); on.exit(dbDisconnect(con, shutdown = TRUE), add = TRUE)
-    for (t in c("native_asset", "model_asset")) if (t %in% dbListTables(con) && "asset_url" %in% dbListFields(con, t)) {
-      n <- dbExecute(con, glue("UPDATE {t} SET asset_url = replace(asset_url, '{from_host}/', '{to_host}/') WHERE asset_url LIKE '{from_host}/%'"))
-      log_info("{v}: sdm.duckdb {t}: {n} rows repointed")
+    for (t in c("native_asset", "model_asset")) if (t %in% dbListTables(con)) for (col in intersect(c("asset_url", "cog_url"), dbListFields(con, t))) {
+      n <- dbExecute(con, glue("UPDATE {t} SET {col} = replace({col}, '{from_host}/', '{to_host}/') WHERE {col} LIKE '{from_host}/%'"))
+      log_info("{v}: sdm.duckdb {t}.{col}: {n} rows repointed")
     }
     dbDisconnect(con, shutdown = TRUE)
   }

@@ -4,7 +4,7 @@
 #   Rscript scripts/check_release_pointers.R <ver> [--n 200] [--shards 20] [--base https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/marine-atlas]
 #                                            [--catalog <assets.parquet path or URL>]   (default {base}/assets.parquet)
 #
-# Reads {base}/{ver}/tables/native_asset.parquet and {base}/assets.parquet anonymously and checks:
+# Reads {base}/{ver}/tables/native_asset.parquet (+ model_asset.parquet's cog_url for v1-v7b, when published) and {base}/assets.parquet anonymously and checks:
 #   1. every pointer URL is a store key (cog/{grid}/{hash}.tif | native/{ds}/{hash}.{tif|pmtiles}), none a versioned path
 #   2. every pointer's key is a row of the catalog, and a pointer's content_hash is its key's hash
 #   3. a random sample of --n distinct pointer URLs answers HTTP 200 (HEAD) with the right content type
@@ -18,6 +18,11 @@ n <- as.integer(opt("--n", "200")); k <- as.integer(opt("--shards", "20"))
 base <- opt("--base", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/marine-atlas")
 fetch <- function(url) { f <- tempfile(); utils::download.file(url, f, mode = "wb", quiet = TRUE); f }
 na  <- as.data.frame(read_parquet(fetch(sprintf("%s/%s/tables/native_asset.parquet", base, ver))))
+# a legacy release (v1-v7b) also publishes model_asset.parquet, whose merged-COG pointers are `cog_url`: the same checks apply
+ma_url <- sprintf("%s/%s/tables/model_asset.parquet", base, ver)
+ma_ok  <- identical(system2("curl", c("-sI", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", shQuote(ma_url)), stdout = TRUE), "200")
+if (ma_ok) { ma <- as.data.frame(read_parquet(fetch(ma_url)))
+  if ("cog_url" %in% names(ma)) { na <- bind_rows(na, transmute(ma, asset_url = cog_url, content_hash = if ("content_hash" %in% names(ma)) content_hash else NA_character_)); cat(sprintf("%s: + %d model_asset cog_url pointers\n", ver, nrow(ma))) } }
 cat_src <- opt("--catalog", sprintf("%s/assets.parquet", base))
 cat_ <- as.data.frame(read_parquet(if (grepl("^https?://", cat_src)) fetch(cat_src) else cat_src))
 key <- asset_key_from_url(na$asset_url)
