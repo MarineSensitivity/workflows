@@ -32,8 +32,10 @@ head1 <- function(u) {
   c(code = sub("^HTTP/[0-9.]+ ([0-9]+).*$", "\\1", h[1]), type = tolower(sub("^[Cc]ontent-[Tt]ype: *", "", trimws(grep("^[Cc]ontent-[Tt]ype", h, value = TRUE)[1]))))
 }
 hd <- t(vapply(smp, head1, c(code = "", type = "")))
-want <- ifelse(grepl("\\.tif$", sub("\\?.*$", "", smp)), "image/tiff", "binary/octet-stream")
-good <- !is.na(hd[, "code"]) & hd[, "code"] == "200" & !is.na(hd[, "type"]) & hd[, "type"] == want   # a missing header is a failure, never a pass
+# the S3 origin stored PMTiles as binary/octet-stream; the storage host (Worker) types them application/vnd.pmtiles
+want <- lapply(grepl("\\.tif$", sub("\\?.*$", "", smp)), function(is_tif)
+  if (is_tif) "image/tiff" else c("application/vnd.pmtiles", "application/octet-stream", "binary/octet-stream"))
+good <- !is.na(hd[, "code"]) & hd[, "code"] == "200" & !is.na(hd[, "type"]) & mapply(function(t, w) t %in% w, hd[, "type"], want)   # a missing header is a failure, never a pass
 bad <- smp[!good]
 cat(sprintf("HEAD sample: %d distinct pointer URLs | not 200 or wrong content type: %d\n", length(smp), length(bad)))
 if (length(bad)) cat("  e.g.", paste(utils::head(bad, 3), collapse = "\n       "), "\n")
