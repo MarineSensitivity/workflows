@@ -24,7 +24,7 @@ names the storage host.
 **Dry run by default.** `REPOINT_PUBLISH=1` uploads; `REPOINT_VERS=v11,v10` chooses the releases
 (default: this checkout's `ver`); `REPOINT_FROM` / `REPOINT_TO` the hosts; `REPOINT_SAMPLE` the number of
 pointer URLs HEAD-checked on the new host (every manifest and boot URL is always checked);
-`OM_PUBLISH` the publisher. The local copies (`{dir_big}/{ver}/marine-atlas/tables/*.parquet`,
+`OM_PUBLISH` the publisher; `REPOINT_SERVER=1` also installs the published pointer tables on the server (a real run is `REPOINT_PUBLISH=1 REPOINT_SERVER=1`). The local copies (`{dir_big}/{ver}/marine-atlas/tables/*.parquet`,
 `sdm.duckdb`'s `native_asset`) are repointed together with the publish so a later `RELEASE_S3_TABLES`
 cannot put the old host back.
 
@@ -224,6 +224,37 @@ if (do_pub) for (p in plans) {
     dbDisconnect(con, shutdown = TRUE)
   }
 } else log_info("REPOINT_PUBLISH unset -- local copies untouched")
+```
+
+## The server's own copies follow the publish (`REPOINT_SERVER=1`)
+
+The serve views on msens1 (`/share/data/big/{ver}/serve.duckdb`, read by the API) are `read_parquet` over the
+server's LOCAL `tables/` copy, so a repoint that only touches the stores leaves them naming the old host. For every
+pointer table the release publishes and the server holds, the published object is fetched from the new host into
+place (a `.new` file, then an atomic `mv`; DuckDB opens the file per query, so the views follow at once) and the
+installed size is compared with the object's. `DEPLOY_TABLES` is NOT the tool for a release this machine holds no
+staged copy of: its `--delete` rsync of `model_cell/` would empty the server's.
+
+```{r}
+#| label: server
+do_srv <- nzchar(Sys.getenv("REPOINT_SERVER"))
+if (!do_srv) { log_info("REPOINT_SERVER unset -- the server's local pointer tables are left as they are") } else {
+  srv <- list()
+  for (p in plans) { v <- p$ver
+    for (k in p$parquet) {
+      dst <- glue("/share/data/big/{v}/tables/{path_file(k)}"); url <- glue("{to_host}/marine-atlas/{v}/{k}")
+      has <- identical(system2("ssh", c("msens", shQuote(glue("test -f {dst} && echo HAS"))), stdout = TRUE), "HAS")
+      if (!has) { srv[[length(srv) + 1]] <- tibble(ver = v, table = path_file(k), server = "absent", bytes = NA_real_); next }
+      want <- as.numeric(resp_header(req_perform(req_method(request(url), "HEAD")), "content-length"))
+      out  <- system2("ssh", c("msens", shQuote(glue("curl -sSf -o {dst}.new '{url}' && mv -f {dst}.new {dst} && stat -c %s {dst}"))), stdout = TRUE, stderr = TRUE)
+      got  <- suppressWarnings(as.numeric(tail(out, 1)))
+      stopifnot("the installed table has the published object's size" = isTRUE(got == want))
+      srv[[length(srv) + 1]] <- tibble(ver = v, table = path_file(k), server = "replaced", bytes = got)
+      log_info("{v}: server {dst} <- {url} ({got} bytes)")
+    }
+  }
+  kable(bind_rows(srv), caption = "server pointer tables")
+}
 ```
 
 ## Gates after the publish: every pointer answers on the new host

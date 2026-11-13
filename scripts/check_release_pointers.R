@@ -17,14 +17,18 @@ opt <- function(flag, default) { i <- which(a == flag); if (length(i)) a[i + 1] 
 n <- as.integer(opt("--n", "200")); k <- as.integer(opt("--shards", "20"))
 base <- opt("--base", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/marine-atlas")
 fetch <- function(url) { f <- tempfile(); utils::download.file(url, f, mode = "wb", quiet = TRUE); f }
-na  <- as.data.frame(read_parquet(fetch(sprintf("%s/%s/tables/native_asset.parquet", base, ver))))
+na_url <- sprintf("%s/%s/tables/native_asset.parquet", base, ver)
+head_code <- function(u) system2("curl", c("-sI", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", shQuote(u)), stdout = TRUE)
+na <- if (identical(head_code(na_url), "200")) as.data.frame(read_parquet(fetch(na_url))) else
+  data.frame(asset_url = character(), content_hash = character())   # v1-v6 publish model_asset.parquet only
 # a legacy release (v1-v7b) also publishes model_asset.parquet, whose merged-COG pointers are `cog_url`: the same checks apply
 ma_url <- sprintf("%s/%s/tables/model_asset.parquet", base, ver)
-ma_ok  <- identical(system2("curl", c("-sI", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", shQuote(ma_url)), stdout = TRUE), "200")
+ma_ok  <- identical(head_code(ma_url), "200")
 if (ma_ok) { ma <- as.data.frame(read_parquet(fetch(ma_url)))
   if ("cog_url" %in% names(ma)) { na <- bind_rows(na, transmute(ma, asset_url = cog_url, content_hash = if ("content_hash" %in% names(ma)) content_hash else NA_character_)); cat(sprintf("%s: + %d model_asset cog_url pointers\n", ver, nrow(ma))) } }
 cat_src <- opt("--catalog", sprintf("%s/assets.parquet", base))
 cat_ <- as.data.frame(read_parquet(if (grepl("^https?://", cat_src)) fetch(cat_src) else cat_src))
+stopifnot("the release publishes native_asset.parquet or model_asset.parquet at this base" = nrow(na) > 0)
 key <- asset_key_from_url(na$asset_url)
 off  <- sum(is.na(key)); miss <- sum(!is.na(key) & !key %in% cat_$key)
 hash_ok <- if ("content_hash" %in% names(na)) all(is.na(na$content_hash) | is.na(key) | na$content_hash == sub("^.*/([0-9a-f]{16})\\.[a-z]+$", "\\1", key)) else NA
