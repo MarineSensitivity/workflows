@@ -730,6 +730,10 @@ if (!do_caddy) {
     # were pruned with the asset store's M6 and the script retired with them — server 3c83278)
     "docker compose build --quiet caddy && ",
     "docker compose run --rm --no-deps -T caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null && ",
+    # the preview cert renews by DNS-01 (Access answers HTTP-01 with its login page; the cert
+    # expired 2026-11-13). validate only checks the token's SHAPE: this gets a real Let's Encrypt
+    # STAGING cert with the preview vhost's own `tls` block and CF_DNS_API_TOKEN, before restarting
+    "caddy/test/dns01_probe.sh && ",
     # `atlas-preview` is the sidecar that clones the atlas `gh-pages` build into /share/atlas_preview
     # (the review host's /{ver}/atlas/ file_server root); `--no-deps caddy` alone never starts it,
     # so the route would serve an empty directory (404 with a valid token). Idempotent when running.
@@ -1014,6 +1018,10 @@ asserts on it, so a misrouted host or a leaked release fails the render. The app
   straight to the origin, which 401s everything, so the gate reads as "closed" while Access is
   not in the request path at all and no reviewer can ever get in. A Cloudflare-proxied response
   carries `cf-ray`; the origin's does not.
+- **the origin certificate is renewing** — read at the origin (SNI to the server IP), it must have
+  ≥ 14 days left (warn < 25). Behind Full (strict) an expired origin cert is a 526 for every
+  reviewer; it renews by DNS-01 at ~30 days left (`server/caddy/Caddyfile` preview `tls`), because
+  Access answers HTTP-01 with its login page — which is how it expired on 2026-11-13.
 - **preview host without a token → never 200** (Cloudflare Access 302s to its login; the
   origin's `jwtauth` 401s). With a Cloudflare Access **service token**
   (`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` in the environment) → 200,
@@ -1080,6 +1088,26 @@ if (!do_check_preview) {
     bad(glue("{prev_host} is NOT proxied through Cloudflare (no cf-ray): set its DNS record to ",
              "Proxied, or Access can never see -- or admit -- a request"))
   else log_info("{prev_host} is proxied through Cloudflare (cf-ray present)")
+
+  # 0b. THE ORIGIN CERT IS RENEWING. Behind Full (strict), an expired origin cert is a 526 for
+  # every reviewer, and nothing above notices until it happens (2026-11-13: HTTP-01 failed 40
+  # times behind Access). The cert renews by DNS-01 at ~30 days left, so < 14 means renewal is
+  # failing. Read at the ORIGIN (SNI to the server IP): through Cloudflare you see its edge cert.
+  cert_ip  <- trimws(system2("dig", c("+short", "app.marinesensitivity.org"), stdout = TRUE))[1]
+  cert_end <- suppressWarnings(system2("sh", c("-c", shQuote(glue(
+    "echo | openssl s_client -connect {cert_ip}:443 -servername {prev_host} 2>/dev/null | ",
+    "openssl x509 -noout -enddate"))), stdout = TRUE, stderr = TRUE))
+  cert_end <- sub("^notAfter=", "", grep("^notAfter=", cert_end, value = TRUE)[1])
+  cert_exp <- as.POSIXct(cert_end, format = "%b %e %H:%M:%S %Y", tz = "GMT")
+  if (is.na(cert_exp)) bad(glue("origin cert for {prev_host} at {cert_ip}: could not read notAfter"))
+  else {
+    days_left <- as.numeric(difftime(cert_exp, Sys.time(), units = "days"))
+    if (days_left < 14)
+      bad(glue("origin cert for {prev_host} expires {cert_end} ({round(days_left, 1)} d): DNS-01 renewal ",
+               "is failing -- `docker logs caddy | grep -i preview`, then caddy/test/dns01_probe.sh"))
+    else if (days_left < 25) log_warn("origin cert for {prev_host} expires {cert_end} ({round(days_left)} d): renewal due")
+    else log_info("origin cert for {prev_host} expires {cert_end} ({round(days_left)} d)")
+  }
 
   # 1. the PUBLIC host never renders a restricted version -- and, since the Atlas cutover (B2,
   #    2026-10-16), renders no Shiny page at all: a restricted version's path form AND its
