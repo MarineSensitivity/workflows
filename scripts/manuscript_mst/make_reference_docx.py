@@ -25,12 +25,13 @@ def set_rpr_defaults(s):
     return s
 st = set_rpr_defaults(st)
 def style_ppr(s, sid, ppr):
-    # replace (or insert) the pPr of one style
+    # replace (or insert) the pPr of one style, in schema order: pPr comes after name/basedOn/next/link/uiPriority/
+    # qFormat/... and immediately before rPr (or at the end of the style when it has no rPr)
     m = re.search(r'(<w:style [^>]*w:styleId="%s"[^>]*>)(.*?)(</w:style>)' % sid, s, flags=re.S)
     if not m: return s
     body = re.sub(r'<w:pPr>.*?</w:pPr>|<w:pPr/>', '', m.group(2), flags=re.S)
-    body = re.sub(r'(<w:qFormat/>|<w:uiPriority[^>]*/>|<w:link [^>]*/>|<w:basedOn [^>]*/>|<w:next [^>]*/>|<w:name [^>]*/>)(?!.*(<w:qFormat/>|<w:uiPriority[^>]*/>|<w:link [^>]*/>|<w:basedOn [^>]*/>|<w:next [^>]*/>|<w:name [^>]*/>))',
-                  r'\1' + ppr, body, count=1, flags=re.S)
+    i = body.find('<w:rPr')
+    body = body[:i] + ppr + body[i:] if i >= 0 else body + ppr
     return s[:m.start()] + m.group(1) + body + m.group(3) + s[m.end():]
 body_ppr = '<w:pPr><w:spacing w:before="0" w:after="120" w:line="360" w:lineRule="auto"/></w:pPr>'
 for sid in ["BodyText", "FirstParagraph"]:
