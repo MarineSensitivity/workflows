@@ -36,6 +36,31 @@ for (k in names(TABLE_SLOTS)) {
   n_done <- n_done + 1
   message("replaced slot ", k)
 }
+# Word's table rules (it declared the 2026-12-01 renders unreadable and its repair rewrote exactly these):
+# (a) Quarto wraps every captioned table or figure in a one-cell layout table whose cell ends with the inner table
+#     and a bookmarkEnd, never a paragraph; unwrap them all, so the caption paragraph, its cross-reference bookmark
+#     and the table or figure sit at body level;
+# (b) every table cell must end with a paragraph; append an empty one where it does not;
+# (c) two body-level tables may not touch; put an empty paragraph between them.
+wrappers <- xml_find_all(body(), paste0(
+  "/w:document/w:body/w:tbl[count(w:tr) = 1 and count(w:tr/w:tc) = 1",
+  " and w:tr/w:tc/w:p/w:pPr/w:pStyle[@w:val = 'ImageCaption' or @w:val = 'TableCaption' or @w:val = 'Caption']]"))
+for (wr in wrappers) {
+  for (kid in xml_find_all(wr, "w:tr/w:tc/*[not(self::w:tcPr)]")) xml_add_sibling(wr, kid, .where = "before", .copy = T)
+  xml_remove(wr)
+}
+if (length(wrappers)) message("unwrapped ", length(wrappers), " caption wrapper tables")
+n_fix <- 0
+for (tc in xml_find_all(body(), "//w:tc")) {
+  last <- xml_children(tc); last <- last[[length(last)]]
+  if (xml_name(last) != "p") { xml_add_child(tc, "w:p"); n_fix <- n_fix + 1 }
+}
+for (tb in xml_find_all(body(), "/w:document/w:body/w:tbl")) {
+  nxt <- xml_find_first(tb, "following-sibling::*[not(self::w:bookmarkEnd) and not(self::w:bookmarkStart)][1]")
+  if (!inherits(nxt, "xml_missing") && xml_name(nxt) == "tbl") { xml_add_sibling(tb, "w:p", .where = "after"); n_fix <- n_fix + 1 }
+}
+if (n_fix) message("added ", n_fix, " paragraphs (cell endings, between tables)")
+
 left <- regmatches(body_text(), gregexpr("TBLSLOT-[A-Za-z0-9_]+-END", body_text()))[[1]]
 if (length(left)) stop("slots without a builder in TABLE_SLOTS: ", paste(unique(left), collapse = ", "))
 
