@@ -20,6 +20,18 @@ This publishes the missing half: **one Item per model**, served by
 **stac-geoparquet** — DuckDB reading Parquet, which is what the rest of this stack already is. The
 static catalog stays as-is; this is additive.
 
+Each Item is a document of the [sdm STAC extension](https://oceanmetrics.io/stac-sdm/) (`sdm:`), and
+the rows are written by **`msens::stac_api_items_sql()`** so that they cannot drift from the static
+catalog: an Item names the extension in `stac_extensions` and carries the `sdm:` block
+`msens::stac_build()` gives its dataset (`sdm:response_type`, `sdm:method`, `sdm:source_authority`,
+`sdm:temporal_interval`, ...), its taxon as `sdm:taxon`, and, in 1.1.0, `sdm:areas` (a merged model
+names the mask layers its own taxon has) and `sdm:reviews`. A harvest of the API had found the Items
+non-conformant: `stac_extensions` was empty and six keys sat in the closed `sdm:` namespace that the
+extension does not define (`sdm:scientific_name`, `sdm:common_name`, `sdm:sp_cat`, now in `sdm:taxon`;
+`sdm:rescale_min`, `sdm:rescale_max`, `sdm:colormap`, display hints that now sit where the static
+catalog puts them, in the `href` of web-map-links links `xyz` / `tilejson`). The `validate` chunk holds
+the Items to the extension's JSON Schema, offline, before anything is deployed.
+
 > **The backend is marked Experimental** by both its repo and the
 > [stac-fastapi docs](https://stac-utils.github.io/stac-fastapi/#backends) (pgstac and
 > Elasticsearch/OpenSearch are the production-ready ones). It is a good fit here because our items
@@ -39,7 +51,15 @@ so this is flatter than full stac-geoparquet.
 | `id` | `VARCHAR` | unique within the collection |
 | `bbox` | `DOUBLE[]` | 4 or 6 values |
 | `assets` | `MAP(VARCHAR, STRUCT(...))` | → dict of asset objects |
+| `links` | `STRUCT(rel, href, type, title)[]` | kept beside the links the API adds (`self`, `parent`, ...) |
+| `stac_extensions` | `VARCHAR[]` | web-map-links + the `sdm` identifier |
 | `datetime`, `mdl_key`, `sdm:*` | any | folded into `properties` |
+
+An empty list is not served, and neither is a NULL member of a `STRUCT` (`convert_type()` returns
+`None` for an empty array and drops the `None` values of a dict), so an absent field of the extension is
+written that way: a taxon without a common name has a NULL `common_name`, a model without areas an
+empty `sdm:areas`, an Item without a tile link an empty `links`. A NULL column value is avoided: it
+reaches the backend as a missing value of a pandas data frame, which it does not drop reliably.
 
 Collections are read from disk, one directory each: `STAC_FILE_PATH/{collection_id}/collection.json`.
 The directory name IS the collection id, so directories are named `msens-{ver}-{ds_key}` to match the
@@ -63,8 +83,20 @@ flowchart LR
 ```{r}
 #| label: setup
 
-librarian::shelf(DBI, dplyr, duckdb, fs, glue, here, jsonlite, logger, quiet = T)
+librarian::shelf(DBI, dplyr, duckdb, fs, glue, here, jsonlite, logger, readr, quiet = T)
 source(here("libs/paths.R"))
+stopifnot(
+  "msens >= 0.70.0 is needed (stac_api_items_sql)" = packageVersion("msens") >= "0.70.0",
+  "stacsdm4r >= 0.2.0 is needed (sdm extension 1.1.0)" = packageVersion("stacsdm4r") >= "0.2.0")
+
+# version of the sdm extension the Items name: the released 1.1.0, or 1.0.0 (no sdm:areas / sdm:reviews)
+sdm_version <- Sys.getenv("SDM_VERSION", "1.1.0")
+# optional tables of areas and expert reviews per dataset or model (columns in ?msens::stac_areas and
+# ?msens::stac_reviews). the release tables record only the mask layers of the merged model
+# (dataset.is_mask), which msens writes on its own; anything else comes from these two files
+read_opt  <- function(f) if (file_exists(f)) read_csv(f, show_col_types = FALSE) else NULL
+d_areas   <- read_opt(here("data/stac_areas.csv"))
+d_reviews <- read_opt(here("data/stac_reviews.csv"))
 
 stac_api  <- glue("{dir_big_v}/marine-atlas/stac-api/{ver}")   # local build target
 stac_src  <- glue("{dir_big_v}/marine-atlas/stac/{ver}")       # static catalog (collection.json)
@@ -87,41 +119,20 @@ ds_keys <- dbGetQuery(con, "SELECT DISTINCT ds_key FROM native_asset ORDER BY 1"
 if (dir_exists(stac_api)) dir_delete(stac_api)
 dir_create(stac_api, recurse = TRUE)
 
-# COG render params live in native_asset (rescale_min/max, colormap) — carried as
-# properties so a client can render an asset without guessing.
+# the rows are msens::stac_api_items_sql(): one per model, with the sdm: block the static catalog gives
+# the dataset, the taxon as sdm:taxon, and the COG render params of native_asset (rescale_min/max,
+# colormap) in the href of web-map-links links (xyz, tilejson), where the static catalog puts them —
+# not in the sdm: namespace, which the extension closes.
+cfg <- msens::stac_cfg(ver)
 build_one <- function(ds) {
   cid <- glue("msens-{ver}-{ds}")
   dir_create(glue("{stac_api}/{cid}"))
   file_copy(glue("{stac_src}/{ds}/collection.json"),
             glue("{stac_api}/{cid}/collection.json"), overwrite = TRUE)
-  pq <- glue("{stac_api}/{cid}/items.parquet")
-  dbExecute(con, glue("
-    COPY (
-      SELECT
-        regexp_replace(regexp_replace(a.mdl_key, '[|]', '-', 'g'), '[:]', '-', 'g') AS id,
-        ST_AsWKB(ST_MakeEnvelope(min(a.xmin), min(a.ymin), max(a.xmax), max(a.ymax))) AS geometry,
-        [min(a.xmin), min(a.ymin), max(a.xmax), max(a.ymax)]                         AS bbox,
-        TIMESTAMP '2023-01-01 00:00:00'                                              AS datetime,
-        a.mdl_key, any_value(a.ms_merge_key) AS ms_merge_key, a.ds_key,
-        any_value(t.scientific_name) AS 'sdm:scientific_name',
-        any_value(t.common_name)     AS 'sdm:common_name',
-        any_value(t.sp_cat)          AS 'sdm:sp_cat',
-        any_value(a.rescale_min)     AS 'sdm:rescale_min',
-        any_value(a.rescale_max)     AS 'sdm:rescale_max',
-        any_value(a.colormap)        AS 'sdm:colormap',
-        map_from_entries(list(struct_pack(
-          key   := a.representation,
-          value := struct_pack(
-            href  := a.asset_url,
-            \"type\" := 'image/tiff; application=geotiff; profile=cloud-optimized',
-            title := CASE a.representation WHEN 'native' THEN 'Native/original surface'
-                                            ELSE 'Model surface (0.05 deg grid)' END,
-            roles := ['data','visual'])))) AS assets
-      FROM native_asset a
-      LEFT JOIN taxon t ON t.ms_merge_key = a.ms_merge_key
-      WHERE a.ds_key = '{ds}'
-      GROUP BY a.mdl_key, a.ds_key
-    ) TO '{pq}' (FORMAT PARQUET)"))
+  pq  <- glue("{stac_api}/{cid}/items.parquet")
+  sql <- msens::stac_api_items_sql(
+    con, ds, cfg, sdm_version = sdm_version, areas = d_areas, reviews = d_reviews)
+  dbExecute(con, glue("COPY ({sql}) TO '{pq}' (FORMAT PARQUET)"))
   n <- dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{pq}')"))$n
   tibble::tibble(collection = cid, items = n,
                  mb = round(as.numeric(file_size(pq)) / 1e6, 2))
@@ -171,6 +182,73 @@ ex <- dbGetQuery(con, glue(
    WHERE mdl_key = 'am|Rep-3437'"))
 log_info("example: id={ex$id} mdl_key={ex$mdl_key} assets={paste(ex$ks[[1]], collapse=',')}")
 stopifnot("example item missing" = nrow(ex) == 1)
+```
+
+### Valid against the sdm extension
+
+What the API will serve is rebuilt from the rows, without the server (`msens::stac_api_items()` makes
+the Item `create_stac_item()` makes: every non-NULL column that is not a member of an Item is a
+property unless it is NULL or an empty list, NULL members of an object are dropped), and validated with `stacsdm4r::sdm_validate()`
+against the JSON Schema bundled with that package: no network. A repeatable sample of each collection
+by default (`STAC_API_VALIDATE_N`, default 300 Items; `STAC_API_VALIDATE_N=all` for every Item). An
+invalid Item stops the render here, before the deploy chunk. Each Item's four required fields must also
+be those of the Collection it is served under, which is the static catalog's `collection.json`.
+
+```{r}
+#| label: validate-sdm
+
+n_val <- Sys.getenv("STAC_API_VALIDATE_N", "300")
+req   <- paste0("sdm:", c("response_type", "method", "source_authority", "temporal_interval"))
+validate_one <- function(cid) {
+  pq    <- glue("{stac_api}/{cid}/items.parquet")
+  src   <- if (n_val == "all") pq else glue(
+    "SELECT * FROM read_parquet('{pq}') USING SAMPLE reservoir({as.integer(n_val)} ROWS) REPEATABLE (42)")
+  items <- msens::stac_api_items(con, as.character(src), cid)
+  coll  <- read_json(glue("{stac_api}/{cid}/collection.json"))
+  bind_rows(lapply(items, function(it) {
+    v <- stacsdm4r::sdm_validate(stacsdm4r::sdm_to_json(it), advice = FALSE)
+    tibble::tibble(
+      collection = cid, id = it$id, ok = isTRUE(v$ok), schema = if (is.null(v$schema)) NA_character_ else v$schema,
+      same_block = identical(unname(it$properties[req]), unname(coll[req])),
+      problem    = paste(v$errors$pointer, v$errors$message, collapse = "; "))
+  }))
+}
+d_val <- bind_rows(lapply(d_built$collection, validate_one))
+d_bad <- filter(d_val, !ok | !same_block | !schema %in% paste0("sdm-", sdm_version))
+# a data frame, so that the problem is printed whole
+if (nrow(d_bad)) print(as.data.frame(head(d_bad, 50)))
+stopifnot(
+  "an Item is not valid against the sdm extension (see the rows printed above)" = all(d_val$ok),
+  "an Item's required sdm: fields differ from its Collection's (rebuild the static catalog)" = all(d_val$same_block),
+  "an Item was validated against another version of the extension" = all(d_val$schema %in% paste0("sdm-", sdm_version)))
+
+# the Collections are the static catalog's: say so when they still name another version of the extension
+coll_ext <- unlist(lapply(d_built$collection, function(cid)
+  grep("stac-sdm", unlist(read_json(glue("{stac_api}/{cid}/collection.json"))$stac_extensions), value = TRUE)))
+sdm_id   <- stacsdm4r::sdm_extension(sdm_version)
+if (any(coll_ext != sdm_id))
+  log_warn(paste(
+    "the static collection.json files name {paste(unique(coll_ext), collapse = ', ')}, the Items {sdm_id}:",
+    "rebuild the static catalog (msens::stac_build) to bring the Collections to the same version"))
+
+# a NULL column value is the one thing the offline rebuild cannot vouch for: whether the API drops it or
+# serves a NaN depends on the pandas of the server image. msens writes none but sdm:taxon for a model
+# without a taxon row (and ms_merge_key where native_asset has none), so name the Items that have one
+n_null <- unlist(lapply(d_built$collection, function(cid) {
+  pq   <- glue("{stac_api}/{cid}/items.parquet")
+  cols <- dbGetQuery(con, glue("DESCRIBE SELECT * FROM read_parquet('{pq}')"))$column_name
+  q    <- paste(glue('count(*) FILTER (WHERE "{cols}" IS NULL) AS "{cols}"'), collapse = ", ")
+  r    <- unlist(dbGetQuery(con, glue("SELECT {q} FROM read_parquet('{pq}')")))
+  r    <- r[r > 0]
+  if (length(r)) names(r) <- paste(cid, names(r))
+  r
+}))
+if (length(n_null))
+  log_warn("NULL column values (check these Items on the API after the deploy): {paste(names(n_null), n_null, collapse = '; ')}")
+
+d_val |>
+  summarise(validated = n(), valid = sum(ok), .by = c(collection, schema)) |>
+  msens::report_table()
 ```
 
 ### No bulk bytes from the VM
@@ -233,6 +311,25 @@ if (!do_deploy) {
     stop(glue("stac-api did not come up serving {ver} (STAC_HTTP {got('STAC_HTTP')}, collections {got('STAC_COLL')} of {n_coll}, items {got('STAC_ITEMS')}):\n"),
          paste(utils::tail(out, 25), collapse = "\n"))
   log_info("stac-api up: HTTP {got('STAC_HTTP')}, {got('STAC_COLL')}/{n_coll} {ver} collections listed, item query answers")
+
+  # what the API SERVES, held to the schema: the gate above rebuilds the Items in R, these are the server's
+  # own (one Item per collection, fetched by id). An Item that lost its stac_extensions or a nested object
+  # on the way through the backend fails here, where a harvester would find it
+  d_srv <- bind_rows(lapply(d_built$collection, function(cid) {
+    id  <- dbGetQuery(con, glue("SELECT min(id) AS id FROM read_parquet('{stac_api}/{cid}/items.parquet')"))$id
+    url <- glue("http://localhost:8085/collections/{cid}/items/{utils::URLencode(id, reserved = TRUE)}")
+    txt <- paste(system2("ssh", c("msens", shQuote(glue("curl -s '{url}'"))), stdout = TRUE), collapse = "\n")
+    v   <- if (!jsonlite::validate(txt)) list(ok = FALSE, errors = data.frame(pointer = "", message = "the answer is not JSON")) else
+      stacsdm4r::sdm_validate(txt, advice = FALSE)
+    tibble::tibble(
+      collection = cid, id = id, ok = isTRUE(v$ok), schema = if (is.null(v$schema)) NA_character_ else v$schema,
+      problem    = paste(v$errors$pointer, v$errors$message, collapse = "; "))
+  }))
+  if (any(!d_srv$ok)) print(as.data.frame(filter(d_srv, !ok)))
+  stopifnot(
+    "an Item the API serves is not valid against the sdm extension (see the rows printed above)" = all(d_srv$ok),
+    "an Item the API serves names another version of the extension" = all(d_srv$schema %in% paste0("sdm-", sdm_version)))
+  log_info("served Items valid against sdm {sdm_version}: {sum(d_srv$ok)} of {nrow(d_srv)} (one per collection)")
 }
 ```
 
@@ -246,7 +343,8 @@ msens::write_manifest(
   target       = "publish_stac_api",
   content_hash = digest::digest(d_built),
   stats = list(collections = nrow(d_built), items = sum(d_built$items),
-               ver = ver, backend = "stac-fastapi-duckdb (experimental)"),
+               ver = ver, backend = "stac-fastapi-duckdb (experimental)",
+               sdm_version = sdm_version, sdm_validated = nrow(d_val), sdm_valid = sum(d_val$ok)),
   force = msens::force_target("publish_stac_api"))
 
 dbDisconnect(con, shutdown = TRUE)
