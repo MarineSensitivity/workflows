@@ -218,21 +218,18 @@ if (length(unreg_vers))
 # strict: exactly "1" is on, unset/"" is off, anything else (0/true/false/no/...)
 # STOPS the render naming the variable -- see libs/app_bundle.R::app_bundle_flag()
 app_bundle_s3 <- app_bundle_flag("APP_BUNDLE_S3")         # the FLAG (default OFF)
-# round 7 (2026-09-26 review, item 8): the same up-front check
-# backfill_versions.qmd runs (its own `has_aws`) -- presence of the CLI is
-# not the question, whether it can AUTHENTICATE is, and a credential-less
-# CLI failing at the publish step is the worst place to find out, after the
-# expensive build already ran. Only actually shells out when the flag is on
-# (a dry run with APP_BUNDLE_S3 unset never touches `aws` at all, same as
-# every other publishing check in this notebook).
-has_aws <- !app_bundle_s3 || (nzchar(Sys.which("aws")) &&
-  identical(0L, suppressWarnings(system2("aws", c("sts", "get-caller-identity"),
-                                         stdout = FALSE, stderr = FALSE))))
+# the up-front check (2026-09-26 review, item 8; R2 only, 2026-12): whether the publisher can WRITE is the
+# question, and a machine without its keys failing at the publish step is the worst place to find out, after the
+# expensive build already ran. om_publish_ready() checks the publisher, its rclone wrapper (the R2 keys) and, only
+# while S3 is still a publish target (OM_STORE unset), the AWS credential. Nothing is asked on a dry run.
+source(here::here("libs/om_publish.R"))
+pub_ready <- if (app_bundle_s3) om_publish_ready() else TRUE
+has_aws   <- isTRUE(as.logical(pub_ready))               # the name is history: "the publisher is usable here"
 if (app_bundle_s3 && !has_aws)
-  stop(paste(
-    "APP_BUNDLE_S3=1 but `aws sts get-caller-identity` failed (no `aws` CLI, or no/invalid",
-    "credentials) -- refusing to start a build this run cannot finish by pushing. Fix",
-    "credentials (or unset APP_BUNDLE_S3 for a dry run) before rendering."), call. = FALSE)
+  stop(paste0(
+    "APP_BUNDLE_S3=1 but the publisher is not usable here (", paste(attr(pub_ready, "why"), collapse = "; "),
+    ") -- refusing to start a build this run cannot finish by publishing. Fix that (or unset APP_BUNDLE_S3 ",
+    "for a dry run) before rendering."), call. = FALSE)
 do_s3       <- app_bundle_s3 && has_aws                  # push to S3 (default OFF)
 base        <- msens::atlas_base_url()
 dir_derived <- if (Sys.info()[["sysname"]] == "Linux") "/share/data/derived" else "~/_big/msens/derived"
@@ -474,7 +471,6 @@ app_bundle_geom_keys_selftest()
 app_bundle_cell_model_selftest()
 app_bundle_head_check_selftest()
 app_bundle_head_check_retry_selftest()
-app_bundle_aws_retry_selftest()
 app_bundle_zone_taxon_check_selftest()
 app_bundle_d17_check_selftest()
 app_bundle_assert_manifest_patch_diff_selftest()
@@ -1953,9 +1949,9 @@ if (do_s3 && nrow(gate_push_block))
 #| label: push
 #| eval: !expr do_s3
 
-s3_root <- "s3://oceanmetrics.io-public/marine-atlas"
+s3_root <- s3_atlas                                 # the atlas KEY ROOT (libs/paths.R); om_prefix() strips it
 
-list_prefix <- function(prefix)   # the store listing (msens::storage_list: the host's JSON folder listing, or aws on the S3 origin)
+list_prefix <- function(prefix)   # the store listing (msens::storage_list: the host's JSON folder listing, or the R2 remote of rclone)
   tryCatch(msens::storage_list(glue("marine-atlas/{prefix}"))$key, error = function(e) character(0))
 
 push_one <- function(b) {

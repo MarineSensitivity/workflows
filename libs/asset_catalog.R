@@ -20,7 +20,7 @@
 # object must answer HEAD 200 on the store first: the catalog never lists an object that is not there.
 catalog_sweep <- function(ver, urls, payload_hash = rep(NA_character_, length(urls)),
                           enc = rep(NA_character_, length(urls)), local_dirs = character(), do_s3 = TRUE,
-                          base = msens::atlas_base_url(), bucket_root = "s3://oceanmetrics.io-public/marine-atlas") {
+                          base = msens::atlas_base_url(), bucket_root = "marine-atlas") {
   stopifnot(grepl("^v[0-9]+[a-z]?$", ver), length(payload_hash) == length(urls), length(enc) == length(urls))
   keep <- !is.na(urls); urls <- urls[keep]; payload_hash <- payload_hash[keep]; enc <- enc[keep]
   catalog <- msens::asset_catalog_read(base)

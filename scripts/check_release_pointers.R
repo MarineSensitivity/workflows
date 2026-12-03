@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 # check_release_pointers.R: after a release is re-pointed at the asset store, prove its PUBLISHED pointers work -- READ ONLY.
 #
-#   Rscript scripts/check_release_pointers.R <ver> [--n 200] [--shards 20] [--base https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/marine-atlas]
+#   Rscript scripts/check_release_pointers.R <ver> [--n 200] [--shards 20] [--base https://storage.oceanmetrics.io/marine-atlas]
 #                                            [--catalog <assets.parquet path or URL>]   (default {base}/assets.parquet)
 #
 # Reads {base}/{ver}/tables/native_asset.parquet (+ model_asset.parquet's cog_url for v1-v7b, when published) and {base}/assets.parquet anonymously and checks:
@@ -15,7 +15,7 @@ suppressMessages({library(arrow); library(dplyr); library(jsonlite); library(mse
 a <- commandArgs(TRUE); ver <- a[1]; stopifnot("usage: check_release_pointers.R <ver> [--n N] [--shards K]" = grepl("^v[0-9]+[a-z]?$", ver))
 opt <- function(flag, default) { i <- which(a == flag); if (length(i)) a[i + 1] else default }
 n <- as.integer(opt("--n", "200")); k <- as.integer(opt("--shards", "20"))
-base <- opt("--base", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/marine-atlas")
+base <- opt("--base", msens::atlas_base_url())             # the storage host (R2); msens's one setting
 fetch <- function(url) { f <- tempfile(); utils::download.file(url, f, mode = "wb", quiet = TRUE); f }
 na_url <- sprintf("%s/%s/tables/native_asset.parquet", base, ver)
 head_code <- function(u) system2("curl", c("-sI", "-m", "20", "-o", "/dev/null", "-w", "%{http_code}", shQuote(u)), stdout = TRUE)

@@ -99,8 +99,10 @@ run() {  # run <ver> <label> <qmd> <output-stem> [extra args...]
   echo "    full log: $log"
 }
 
+# objects under cog/<grid>/ on the store, through msens::storage_list (the storage host's listing, or the R2 remote
+# of rclone on a publishing machine): never the retired AWS bucket
 store_count() {
-  aws s3 ls "s3://oceanmetrics.io-public/marine-atlas/cog/$1/" --recursive 2>/dev/null | wc -l | tr -d ' '
+  Rscript -e 'cat(nrow(msens::storage_list(sprintf("marine-atlas/cog/%s/", commandArgs(TRUE)[1]))))' "$1" 2>/dev/null || echo "?"
 }
 
 echo "==> stage=$STAGE  versions: $VERS  (msens >= $MSENS_MIN)"

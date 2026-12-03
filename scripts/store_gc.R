@@ -6,21 +6,29 @@
 #
 #   Rscript scripts/store_gc.R [--go] [--max <n>]
 #
+# The store is R2 (2026-12). The objects are deleted through libs/store_delete.R: `rclone delete` on the R2 remote
+# of the Ocean Metrics wrapper, the door om-publish writes through. The script REFUSES to run a --go without that
+# remote. The retired AWS bucket is deleted from too only with STORE_DELETE_S3=1 and OM_S3_BUCKET=<its name>
+# (off by default, while it still exists). Without --go the same delete runs as rclone's DRY RUN and prints
+# what would go, so a dry run exercises the path.
+#
 # Every run: fetch the catalog (assets.parquet) and every release's pointers, list the unreferenced rows
 # (count, bytes, by store prefix / first_ver / created date) and write them to a CSV in tempdir() (keys only; the --go record keeps them).
-# With --go: delete each object from the bucket (aws s3 rm, one call per key -- there are tens, not thousands),
-# drop its row from the catalog and push the rewritten assets.parquet (asset_catalog_write(), the same writer
+# With --go: delete the objects from R2 (one `rclone delete` of the key list),
+# drop their rows from the catalog and push the rewritten assets.parquet (asset_catalog_write(), the same writer
 # publish_native.qmd uses), remove the local store-mirror copy if there is one, re-read the published catalog
 # and assert the keys are gone, and record data/manifests/store_gc.json. --max refuses to delete more than n
 # objects (default 500): garbage comes in tens; thousands means a pointer table failed to download, not garbage.
-# Bucket versioning is on with a 30-day noncurrent expiry, so a deleted object is recoverable for 30 days.
+# R2 has NO object versioning: a deleted object is gone (the AWS bucket kept noncurrent versions for 30 days). The
+# guards are the pointer join, --max, the dry run and the local store mirror publish_native.qmd keeps.
 suppressMessages({library(msens); library(arrow); library(jsonlite); library(glue)})
 source(here::here("libs/store_pointers.R"))
+source(here::here("libs/store_delete.R"))
 
 a   <- commandArgs(TRUE)
 go  <- "--go" %in% a
 mx  <- { i <- which(a == "--max"); if (length(i)) as.integer(a[i + 1]) else 500L }
-base   <- atlas_base_url(); bucket <- "oceanmetrics.io-public"; root <- "marine-atlas"
+base   <- atlas_base_url(); root <- "marine-atlas"
 dir_as <- path.expand("~/_big/msens/derived/asset_store")          # the local catalog + store mirror publish_native.qmd keeps
 say <- function(...) cat(sprintf(...), "\n")
 
@@ -41,22 +49,29 @@ f_c <- file.path(tempdir(), "store_gc_candidates.csv")               # not under
 write.csv(g, f_c, row.names = FALSE)
 say("candidates written: %s", f_c)
 if (!nrow(g)) { say("nothing to collect"); quit(status = 0) }
-if (!go) { say("dry run: nothing deleted (add --go)"); quit(status = 0) }
-stopifnot("more candidates than --max allows -- a pointer source probably failed to load; look before deleting" = nrow(g) <= mx)
+stopifnot("more candidates than --max allows -- a pointer source probably failed to load; look before deleting" = nrow(g) <= mx || !go)
+rdy <- store_delete_ready()
+if (!go) {
+  # the same delete as --go, as rclone's dry run: it lists what would go on R2 and removes nothing
+  if (rdy) print(store_delete(keys = paste0(root, "/", utils::head(g$key, mx)), really = FALSE), row.names = FALSE) else
+    say("no R2 remote on this machine (%s): the dry run of the delete itself is skipped", attr(rdy, "why"))
+  say("dry run: nothing deleted (add --go)"); quit(status = 0)
+}
+stopifnot("--go refused: the R2 remote (the rclone wrapper om-publish writes through) is missing on this machine" = isTRUE(as.logical(rdy)))
 
 # --go ----------------------------------------------------------------------------------------------------
-t0 <- Sys.time(); gone <- character()
-for (k in g$key) {
-  rc <- system2("aws", c("s3", "rm", shQuote(glue("s3://{bucket}/{root}/{k}")), "--only-show-errors"))
-  if (!identical(as.integer(rc), 0L)) stop(glue("aws s3 rm failed for {k} ({length(gone)} deleted so far; the catalog is untouched)"))
-  gone <- c(gone, k)
-  if (file.exists(file.path(dir_as, "store", k))) unlink(file.path(dir_as, "store", k))
-}
-say("deleted %d objects from s3://%s/%s/", length(gone), bucket, root)
+t0 <- Sys.time()
+del <- tryCatch(store_delete(keys = paste0(root, "/", g$key), really = TRUE),
+                error = function(e) stop("the delete failed part-way; the catalog is untouched, rerun: ", conditionMessage(e)))
+print(del, row.names = FALSE)
+stopifnot("R2 deleted fewer objects than asked -- look before the catalog is rewritten" = del$n[del$store == "r2"] == nrow(g))
+gone <- g$key
+for (k in gone) if (file.exists(file.path(dir_as, "store", k))) unlink(file.path(dir_as, "store", k))
+say("deleted %d objects from %s/%s/", length(gone), paste(del$remote, collapse = " and "), root)
 cat1 <- cat0[!cat0$key %in% gone, , drop = FALSE]
 f_new <- file.path(dir_as, "assets.parquet")                        # the local copy publish_native.qmd pushes from
 asset_catalog_write(cat1, f_new)
-source(here::here("libs/om_publish.R"))                                 # the one writer: om-publish (R2 then S3)
+source(here::here("libs/om_publish.R"))                                 # the one writer: om-publish (om_store(): R2, or R2 then S3)
 tryCatch(om_publish(f_new, root, really = TRUE, as = "assets.parquet", cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet"),
          error = function(e) stop("pushing the rewritten catalog failed -- the objects are gone but the catalog still lists them: rerun (", conditionMessage(e), ")"))
 say("catalog: %d -> %d rows, pushed assets.parquet", nrow(cat0), nrow(cat1))

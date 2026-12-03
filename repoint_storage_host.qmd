@@ -28,16 +28,25 @@ pointer URLs HEAD-checked on the new host (every manifest and boot URL is always
 `sdm.duckdb`'s `native_asset`) are repointed together with the publish so a later `RELEASE_S3_TABLES`
 cannot put the old host back.
 
+**R2 is the only store (2026-12).** The objects to rewrite are fetched from the storage host (`REPOINT_SRC`,
+default `REPOINT_TO`): both stores held the same bytes, and the AWS origin is retired. With `OM_STORE=r2`
+(libs/om_publish.R) the publish writes R2 alone, and the two steps that ask the AWS origin a question (the
+"was it missing there too" fallback of the HEAD checks, and `scripts/storage_parity.R`) are skipped. The
+classes of object this notebook does not cover are `repoint_leftovers.qmd`'s.
+
 ## Setup
 
 ```{r}
 #| label: setup
 librarian::shelf(dplyr, glue, knitr, logger, jsonlite, DBI, duckdb, fs, httr2, MarineSensitivity/msens, quiet = TRUE)
 source(here::here("libs/paths.R"))
+source(here::here("libs/om_publish.R"))
 stopifnot("msens >= 0.69.0 (storage_list)" = packageVersion("msens") >= "0.69.0")
 
 from_host <- sub("/+$", "", Sys.getenv("REPOINT_FROM", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public"))
 to_host   <- sub("/+$", "", Sys.getenv("REPOINT_TO",   "https://storage.oceanmetrics.io"))
+src_host  <- sub("/+$", "", Sys.getenv("REPOINT_SRC",  to_host))   # where the objects are READ: the storage host
+ask_old   <- om_store() != "r2"                                    # may the retired origin still be asked (HEAD, parity)?
 vers      <- trimws(strsplit(Sys.getenv("REPOINT_VERS", ver), ",")[[1]])
 do_pub    <- nzchar(Sys.getenv("REPOINT_PUBLISH"))
 n_sample  <- as.integer(Sys.getenv("REPOINT_SAMPLE", "200"))
@@ -83,7 +92,7 @@ shard_keys <- function(v) {
 }
 plans <- lapply(vers, function(v) {
   tbls <- c("tables/native_asset.parquet", "tables/model_asset.parquet")
-  tbls <- tbls[vapply(tbls, function(t) head_ok(glue("{from_host}/marine-atlas/{v}/{t}")), logical(1))]
+  tbls <- tbls[vapply(tbls, function(t) head_ok(glue("{src_host}/marine-atlas/{v}/{t}")), logical(1))]
   stopifnot("a release publishes a pointer table" = length(tbls) > 0)
   list(ver = v, json = c("manifest.json", "app/boot.json", shard_keys(v)), parquet = tbls,
        stage = path(path_expand(dir_big), v, "marine-atlas", "repoint"))   # a literal ~ never reaches curl
@@ -120,12 +129,12 @@ rows <- list()
 for (p in plans) {
   v <- p$ver; src_dir <- path(p$stage, "src"); out_dir <- path(p$stage, "out")
   for (k in p$json) {
-    src <- get_file(glue("{from_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
+    src <- get_file(glue("{src_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
     n <- rewrite_json(src, path(out_dir, k))
     rows[[length(rows) + 1]] <- tibble(ver = v, key = k, kind = "json", urls_rewritten = n)
   }
   for (k in p$parquet) {
-    src <- get_file(glue("{from_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
+    src <- get_file(glue("{src_host}/marine-atlas/{v}/{k}"), path(src_dir, k))
     n <- rewrite_parquet(src, path(out_dir, k))
     rows[[length(rows) + 1]] <- tibble(ver = v, key = k, kind = "parquet", urls_rewritten = n)
   }
@@ -163,7 +172,7 @@ for (p in plans) {
   # not serve either is a placeholder, not a repoint failure
   todo <- todo[startsWith(todo, paste0(to_host, "/")) & grepl("\\.[A-Za-z0-9]+$", todo)]
   ok <- vapply(todo, head_ok, logical(1))
-  if (any(!ok)) { old_ok <- vapply(sub(paste0("^", to_host), from_host, todo[!ok]), head_ok, logical(1)); ok[!ok] <- !old_ok }
+  if (any(!ok) && ask_old) { old_ok <- vapply(sub(paste0("^", to_host), from_host, todo[!ok]), head_ok, logical(1)); ok[!ok] <- !old_ok }
   checks[[v]] <- tibble(ver = v, urls_checked = length(todo), from_manifest_boot = length(must), ok = sum(ok), failed = sum(!ok),
                         other_hosts = paste(foreign, collapse = " "))
   if (any(!ok)) { for (u in head(todo[!ok], 20)) log_warn("{v}: no answer on the new host: {u}")
@@ -210,7 +219,7 @@ for (p in plans) {
   om(c("--cache-control", "no-cache", "--keep-history", shQuote(path(out_dir, "manifest.json")), glue("marine-atlas/{v}")), glue("{v} manifest.json"))
   pub[[v]] <- tibble(ver = v, tables = length(p$parquet), shards = length(shards), published = do_pub)
 }
-kable(bind_rows(pub), caption = if (do_pub) "published through om-publish (R2 then S3)" else "om-publish DRY RUN (REPOINT_PUBLISH=1 uploads)")
+kable(bind_rows(pub), caption = if (do_pub) glue("published through om-publish ({om_store_label()})") else "om-publish DRY RUN (REPOINT_PUBLISH=1 uploads)")
 ```
 
 ## Local copies follow the publish
@@ -278,10 +287,12 @@ for (p in plans) {
     st <- system2("Rscript", c("scripts/check_release_pointers.R", v, "--base", paste0(to_host, "/marine-atlas")), stdout = TRUE, stderr = TRUE)   # the atlas root, as its default
     cat(paste(tail(st, 6), collapse = "\n"), "\n")
     stopifnot("check_release_pointers.R passes on the new host" = is.null(attr(st, "status")) || attr(st, "status") == 0)
-    pr <- system2("Rscript", c("scripts/storage_parity.R", v), stdout = TRUE, stderr = TRUE)
-    cat(paste(tail(pr, 3), collapse = "\n"), "\n")
-    stopifnot("storage_parity.R passes" = is.null(attr(pr, "status")) || attr(pr, "status") == 0)
-    gates[[v]] <- tibble(ver = v, pointers = "PASS", parity = "PASS")
+    if (ask_old) {   # the two stores are compared only while both are written; R2 alone has nothing to be on a par with
+      pr <- system2("Rscript", c("scripts/storage_parity.R", v), stdout = TRUE, stderr = TRUE)
+      cat(paste(tail(pr, 3), collapse = "\n"), "\n")
+      stopifnot("storage_parity.R passes" = is.null(attr(pr, "status")) || attr(pr, "status") == 0)
+    }
+    gates[[v]] <- tibble(ver = v, pointers = "PASS", parity = if (ask_old) "PASS" else "skipped (OM_STORE=r2)")
   } else gates[[v]] <- tibble(ver = v, pointers = "dry run", parity = "dry run")
 }
 kable(bind_rows(gates), caption = "post-publish gates")

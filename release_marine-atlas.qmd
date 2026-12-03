@@ -14,7 +14,7 @@ editor_options:
 
 Publish the **v8 marine-atlas** and stand up its serving, reproducibly:
 
-1. **Data → S3** `s3://oceanmetrics.io-public/marine-atlas/{ver}/`:
+1. **Data → the store** `marine-atlas/{ver}/` (R2, read at `https://storage.oceanmetrics.io/marine-atlas/{ver}/`):
    - `tables/` — derived scoring tables (`cell`, `taxon`, `dataset`, `model`,
      `cell_metric`, `zone*`, `metric`) + the relational tables (`taxon_model`, `listing`).
    - `dist_merged/` — merged per-taxon surfaces (`ms_merge|…`); `dist_merged_er/` — the per-cell
@@ -60,8 +60,8 @@ cell_mc   <- glue("{serve_dir}/cell_model")   # partitioned by spatial tile (per
 # views (DEPLOY_TABLES) enumerates it, and the staging chunk that used to define it is skipped
 rel_tables <- if (dir_exists(tbl_dir)) path_ext_remove(path_file(dir_ls(tbl_dir, glob = "*.parquet"))) else character(0)
 manifest  <- here("data/manifests/release_marine-atlas.json"); dir_create(path_dir(manifest))
-s3_ver    <- glue("{s3_atlas}/{ver}")                      # s3://…/marine-atlas/v8
-s3_http   <- glue("https://s3.us-east-1.amazonaws.com/{sub('^s3://', '', s3_ver)}")  # path-style
+s3_ver    <- glue("{s3_atlas}/{ver}")                      # the release's KEY ROOT (libs/paths.R): om_prefix() -> marine-atlas/v8
+ver_http  <- glue("{atlas_http}/{ver}")                    # where the published release is READ: the storage host (R2)
 do_s3     <- !nzchar(Sys.getenv("RELEASE_NO_S3"))
 do_raw    <-  nzchar(Sys.getenv("RELEASE_RAW"))
 do_deploy <-  nzchar(Sys.getenv("RELEASE_DEPLOY"))
@@ -222,26 +222,29 @@ msens::report_table(tibble(
 # sake and logged: om-publish never deletes, so a stale serve/model_cell/ partition of a renumbered mdl_id set is
 # pruned by the store gc (scripts/store_gc.R), not by the publish (R2 migration, step 5, 2026-11-13).
 source(here("libs/om_publish.R"))
+log_info("publish target: {om_store_label()} (OM_STORE={om_store()}; OM_STORE=r2 skips the S3 leg)")
 sync <- function(local, prefix, del = FALSE, tries = 4) {
   if (!dir_exists(local)) { log_warn("skip (missing): {local}"); return(invisible()) }
   pre <- om_prefix(glue("{s3_ver}/{prefix}"))
   if (del) {
     # om-publish never deletes, and a stale key under this prefix (a serve/model_cell partition of a mdl_id that
-    # renumbered) would be served beside the new ones by the Hive glob. So the publish REFUSES while any exists; the
-    # removal is a reviewed `rclone delete` on both stores with Ben's go. The listing is the S3 origin's (one `aws s3 ls`
-    # through msens::storage_list); the host's folder walk would be one request per partition.
-    remote    <- tryCatch(msens::storage_list(glue("{pre}/"), base = "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public")$key,
+    # renumbered) would be served beside the new ones by the model_cell file list. So the publish REFUSES while any
+    # exists; the removal is a reviewed delete (libs/store_delete.R: `rclone delete` on R2, dry run first) with Ben's go.
+    # The listing is the STORE's own, through msens::storage_list (msens >= 0.73.0): one `rclone lsf -R` of the R2 remote
+    # on a publishing machine, else the storage host's folder walk (one paced request per partition: minutes, not
+    # seconds, for ~18,000 partitions). It never lists the retired AWS bucket.
+    remote    <- tryCatch(msens::storage_list(glue("{pre}/"))$key,
                           error = function(e) stop(glue("cannot list {pre}/ to check for stale keys: {conditionMessage(e)}")))
     local_rel <- path_rel(dir_ls(local, recurse = TRUE, type = "file"), local)
     stale     <- setdiff(sub(glue("^{pre}/"), "", remote), local_rel); stale <- stale[!grepl("^_history/", stale)]
     if (length(stale)) stop(glue("{length(stale)} stale key(s) under {pre}/ absent locally (e.g. {stale[1]}): om-publish never ",
-                                 "deletes -- remove them (reviewed rclone delete on both stores) before publishing {prefix}/"))
+                                 "deletes -- remove them (libs/store_delete.R, reviewed, dry run first) before publishing {prefix}/"))
     log_info("{prefix}: no stale keys on the store ({length(remote)} remote, {length(local_rel)} local)")
   }
   for (i in seq_len(tries)) {
     ok <- tryCatch({ om_publish(local, pre, really = TRUE, what = prefix); TRUE }, error = function(e) {
       if (grepl("exit 3", conditionMessage(e))) stop(e); log_warn("{conditionMessage(e)}"); FALSE })
-    if (ok) { log_info("published {path_file(local)} -> {pre} (both stores)"); return(invisible()) }
+    if (ok) { log_info("published {path_file(local)} -> {pre} ({om_store_label()})"); return(invisible()) }
     log_warn("publish {prefix} attempt {i}/{tries} failed (transient?); retrying ...")
   }
   stop(glue("publish of {prefix} failed after {tries} attempts"))
@@ -266,25 +269,27 @@ if (do_s3) {
 ## Public-read CORS for browser DuckDB-WASM (`query.html`)
 
 The workflows [`query.html`](query.html) page runs DuckDB-WASM **in the browser** and range-reads the
-public `tables/*.parquet` directly. That needs the bucket's CORS to allow the `Range` request header:
-a bare `AllowedMethods:[GET]` rule returns **403** on the preflight (`Access-Control-Request-Headers:
-range`). One-time + idempotent; gated behind `RELEASE_CORS=1` so a normal release leaves CORS
-untouched. The policy is a committed file (`data/s3/cors_public.json`) — public-read only, no ACL
-change. Roll back with the 2-line `{AllowedMethods:[GET], AllowedOrigins:[*]}` prior config.
+public `tables/*.parquet` directly. That needs CORS to allow the `Range` request header: a bare
+`AllowedMethods:[GET]` rule returns **403** on the preflight (`Access-Control-Request-Headers: range`).
+
+**No-op since the move to R2 (2026-12).** The published tables are read through the storage host
+(`https://storage.oceanmetrics.io`), a Cloudflare Worker that answers the preflight and sets the CORS
+headers itself, and the R2 bucket's own CORS policy is set on the bucket by Ben (Cloudflare dashboard),
+not from a notebook. This chunk used to put `data/s3/cors_public.json` on the AWS bucket with the AWS
+CLI (`RELEASE_CORS=1`); that bucket is retired, so the chunk changes nothing and only says so. The
+committed policy file stays as the reference for what a browser reader needs (GET/HEAD, the `Range`
+request header, any origin).
 
 ```{r}
 #| label: s3-cors
 #| eval: !expr do_stage
-cors_file <- here("data/s3/cors_public.json")
-if (nzchar(Sys.getenv("RELEASE_CORS")) && file_exists(cors_file)) {
-  bucket <- sub("^s3://([^/]+)/.*$", "\\1", s3_ver)                    # oceanmetrics.io-public
-  system2("aws", c("s3api", "put-bucket-cors", "--bucket", bucket,
-                   "--cors-configuration", glue("file://{cors_file}")))
-  log_info("applied public-read CORS (GET/HEAD + Range header) to s3://{bucket} for browser DuckDB-WASM")
-} else log_info("s3 CORS unchanged (set RELEASE_CORS=1 to (re)apply data/s3/cors_public.json)")
+# a no-op: nothing here writes a bucket policy (see the note above). RELEASE_CORS is accepted and ignored, loudly
+if (nzchar(Sys.getenv("RELEASE_CORS"))) {
+  log_warn("RELEASE_CORS is set but does nothing: the R2 bucket's CORS is set on the bucket by Ben and the storage host answers the preflight; no policy was written")
+} else log_info("CORS: nothing to do (R2 bucket CORS is set on the bucket; the storage host answers the preflight)")
 ```
 
-## Build the tiny view DB (views over the S3 Parquet)
+## Build the tiny view DB (views over the published Parquet)
 
 ```{r}
 #| label: viewdb
@@ -299,20 +304,23 @@ if (file_exists(viewdb)) file_delete(viewdb)
 cv <- dbConnect(duckdb())
 dbExecute(cv, glue("ATTACH '{viewdb}' AS serve (STORAGE_VERSION 'v1.0.0')"))
 dbExecute(cv, "USE serve")
-# view sources: the released S3 Parquet (production) OR the local staged Parquet when
-# RELEASE_NO_S3 (a local dry-run — nothing was pushed, so an S3 view would point at nothing).
-if (do_s3 || do_s3_tbl) {   # S3 views whenever the tables live on S3 (even a tables-only push)
+# view sources: the PUBLISHED Parquet on the storage host (production) OR the local staged Parquet when
+# RELEASE_NO_S3 (a local dry-run — nothing was pushed, so a view over the store would point at nothing).
+stopifnot("msens >= 0.73.0 (model_cell_urls, model_cell_view_sql)" = packageVersion("msens") >= "0.73.0")
+if (do_s3 || do_s3_tbl) {   # store views whenever the tables live on the store (even a tables-only push)
   dbExecute(cv, "INSTALL httpfs; LOAD httpfs;")
-  # tables: single files via explicit path-style HTTPS -> anonymous GET + HTTP range (the dotted
-  # bucket breaks virtual-hosted TLS, so never use s3://… for these).
-  tbl_src <- glue("{s3_http}/tables")
-  # model_cell glob needs S3 LIST -> the aws extension + credential chain (server has creds).
-  dbExecute(cv, "INSTALL aws; LOAD aws; SET s3_url_style='path';")
-  dbExecute(cv, "CREATE OR REPLACE SECRET atlas_s3 (TYPE s3, PROVIDER credential_chain, REGION 'us-east-1');")
-  mc_glob <- glue("s3://{sub('^s3://', '', s3_ver)}/serve/model_cell/*/*.parquet")
+  # tables: single files over HTTPS from the storage host -> anonymous GET + HTTP range, no credentials
+  tbl_src <- glue("{ver_http}/tables")
+  # model_cell: HTTPS has no glob, so the view reads an explicit FILE LIST, one data_0.parquet per partition
+  # (msens::model_cell_urls). The partitions are the ones just staged and published from serve_mc, so no listing of
+  # the store is needed; `WHERE mdl_id = ...` still opens one file (the partition is read from the path). No S3 API,
+  # no aws extension, no secret: a reader of this file needs no credential.
+  mc_ids <- as.numeric(sub("^mdl_id=", "", path_file(dir_ls(serve_mc, type = "directory", regexp = "mdl_id=[0-9]+$"))))
+  mc_src <- msens::model_cell_urls(ver_http, mdl_ids = mc_ids)
+  stopifnot("the staged serve/model_cell has partitions" = length(mc_src) > 0)
 } else {
   tbl_src <- tbl_dir                                 # local staged tables
-  mc_glob <- glue("{serve_mc}/*/*.parquet")          # local partitioned serve
+  mc_src  <- glue("{serve_mc}/*/*.parquet")          # local partitioned serve (a glob works on a local path)
 }
 # scoring tables store the metric in `val`; the Shiny apps still reference `value` (the pipeline
 # value->val rename never fully propagated), so expose `val AS value` on these views as a
@@ -326,10 +334,7 @@ for (t in rel_tables) {
 # path reads one partition by EXACT path in titiler (factory mdl_key->mdl_id fast-path, anonymous
 # GET, no LIST). This glob VIEW is for ad-hoc/statistics queries; it joins the `model` view back to
 # the STABLE mdl_key so ad-hoc queries can select by mdl_key, not the internal id.
-dbExecute(cv, glue("CREATE VIEW model_cell AS
-  SELECT m.mdl_key, mc.mdl_id, mc.cell_id, mc.val, mc.val AS value
-  FROM read_parquet('{mc_glob}', hive_partitioning = true) mc
-  JOIN model m USING (mdl_id)"))
+dbExecute(cv, msens::model_cell_view_sql(as.character(mc_src), replace = FALSE))   # the one definition of the view (msens)
 # cell_model — the SAME rows partitioned by a 2.5-degree spatial tile, for the
 # per-CELL and per-POLYGON questions model_cell cannot answer (clicked cell,
 # Report-tab area). Deliberately a LOCAL path on the server, never S3: those
@@ -352,7 +357,7 @@ dbExecute(cv, glue("CREATE VIEW cell_model AS
 msens::cell_grid_write(cv, msens::grid_for_ver(ver))
 msens::cell_model_tile_check(cv)
 dbDisconnect(cv, shutdown = TRUE)
-log_info("view DB {viewdb} ({round(file_size(viewdb)/1e3,1)} KB) — {if (do_s3 || do_s3_tbl) 'S3' else 'LOCAL'} sources, model_cell by mdl_id, cell_model by spatial tile (local)")
+log_info("view DB {viewdb} ({round(file_size(viewdb)/1e3,1)} KB) — {if (do_s3 || do_s3_tbl) 'storage host' else 'LOCAL'} sources, model_cell by mdl_id, cell_model by spatial tile (local)")
 ```
 
 ## Emit STAC catalog (tile links → titiler-{ver})
@@ -558,9 +563,9 @@ if (!do_tables) {
   log_info("RELEASE_DEPLOY/DEPLOY_TABLES unset — leaving the server's table views as they are")
 } else {
   system2("ssh", c("msens", glue("mkdir -p {srv_tables} {srv_modelcell}")))
-  # PULL from S3 on the server rather than PUSH from here.
+  # PULL from the store on the server rather than PUSH from here.
   #
-  # tables/ is ~445 MB and S3 is the published artifact sitting in the SAME REGION as msens1,
+  # tables/ is ~445 MB and the published artifact sits behind the storage host's edge,
   # so the server fetches it in seconds; pushing it up from a laptop is a ~20-minute transfer
   # over a ~400 KB/s link. That transfer failed three times in one night — the render process
   # died mid-rsync each time, leaving an orphaned rsync still writing into the destination and,
@@ -569,15 +574,20 @@ if (!do_tables) {
   # Pulling is also the stronger guarantee: the server ends up holding exactly what was
   # PUBLISHED, not whatever happens to be staged on the machine driving the release.
   if (do_s3_tbl) {
-    out_t <- system2("ssh", c("msens", shQuote(glue(
-      "aws s3 sync {s3_ver}/tables/ {srv_tables}/ --delete --only-show-errors && echo TABLES_OK"))),
+    # anonymously over HTTPS from the storage host (libs/server_pull.R): the server holds no store credential and
+    # needs none. each table is fetched to a .new file, its size asserted against the staged file that was just
+    # published, then moved into place; a table the release no longer publishes is removed (what --delete did).
+    source(here("libs/server_pull.R"))
+    tbl_files <- path_file(dir_ls(tbl_dir, glob = "*.parquet"))
+    out_t <- system2("ssh", c("msens", shQuote(server_pull_cmd(
+      glue("{ver_http}/tables"), tbl_files, as.numeric(file_size(path(tbl_dir, tbl_files))), srv_tables, ok = "TABLES_OK"))),
       stdout = TRUE, stderr = TRUE)
     if (!any(grepl("TABLES_OK", out_t))) stop(paste(tail(out_t, 15), collapse = "\n"))
-    log_info("server pulled tables from S3 -> {srv_tables}")
+    log_info("server pulled {length(tbl_files)} tables from {ver_http}/tables -> {srv_tables}")
   } else {
-    # nothing was pushed to S3 this run, so the local copy is the only source
+    # nothing was pushed to the store this run, so the local copy is the only source
     system2("rsync", c("-aq", "--delete", glue("{tbl_dir}/"), glue("msens:{srv_tables}/")))
-    log_info("synced tables -> msens:{srv_tables} (rsync — tables not on S3 this run)")
+    log_info("synced tables -> msens:{srv_tables} (rsync — tables not published this run)")
   }
   # model_cell too — the LAST remote table. The v8 species app reads it in two
   # places (mdl_bbox() for fit_bounds, and the clicked-cell value), and both are

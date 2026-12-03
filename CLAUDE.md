@@ -446,24 +446,35 @@ on `mdl_key` (`msens::mdl_key_raw()` / `mdl_key_merged()`). Values live in a `va
 
 ### Release + serving
 
-- **`release_marine-atlas.qmd`** publishes Parquet to S3 (`msens::attach_atlas()` reads it back;
-  the dotted bucket `oceanmetrics.io-public` needs **path-style** addressing + the `aws` extension
-  for globs). The **serving surface** is `serve/model_cell/mdl_id=*/data_0.parquet` — Hive-**partitioned
+- **`release_marine-atlas.qmd`** publishes Parquet to the store (R2; `msens::attach_atlas()` reads it back
+  over HTTPS from the storage host, with `model_cell` as a view over the release's file list, because
+  httpfs cannot glob over HTTPS). The **serving surface** is `serve/model_cell/mdl_id=*/data_0.parquet` — Hive-**partitioned
   by the dense `mdl_id`**, so a titiler tile reads exactly one partition as a point read. (It was
   once a single file sorted by `mdl_key`; the release now syncs with `--delete` to prune that.)
 - **Serving = a tiny view-only DuckDB** (`serve.duckdb`, KB) whose `model_cell` is a VIEW over the
-  S3 Parquet — never a multi-GB DB. `titiler-v8` (parallel to v7) reads it; the factory
+  published Parquet — never a multi-GB DB. `titiler-v8` (parallel to v7) reads it; the factory
   (`../server/titiler/factory.py`) is env-driven and its SQL validator blocks `read_parquet` in
   *client* SQL, so the client sends `SELECT cell_id, val AS value FROM model_cell WHERE mdl_key='…'`.
 - **STAC** via `msens::stac_build(version="v8")`. Deploy is gated behind `RELEASE_DEPLOY=1`.
 - **Every write to the public bucket goes through `libs/om_publish.R`** (`om_publish()`, a wrapper of the Ocean
-  Metrics publisher `om-publish.sh`: R2 then S3, never a delete, dry run unless `really = TRUE`, content types from
-  the extension, exit 3 rather than overwrite a content-hash-named key with other bytes; R2 migration decision 1,
-  2026-11-13). No notebook calls `aws s3 cp/sync` any more; `aws` remains for deletes (the prune/gc scripts, Ben's
-  go) and for S3-origin listings (`msens::storage_list()` on the origin, where the host's folder walk would be
-  thousands of requests). The published atlas is READ from the storage host
-  `https://storage.oceanmetrics.io` (a Cloudflare Worker over R2; `storage.marinesensitivity.org` 301s there), and
-  `repoint_storage_host.qmd` is how a release's manifest, bundle and pointer tables moved there.
+  Metrics publisher `om-publish.sh`: never a delete, dry run unless `really = TRUE`, content types from the
+  extension, exit 3 rather than overwrite a content-hash-named key with other bytes; R2 migration decision 1,
+  2026-11-13). **R2 is the store (2026-12); the AWS bucket `oceanmetrics.io-public` is retired.** The one switch is
+  `OM_STORE=r2` in the environment of a render: every `om_publish()` then passes `--only-r2` and the S3 leg is
+  skipped, with no AWS credential asked for. Unset, a publish still writes R2 then S3 (the default is Ben's to
+  flip); `Rscript scripts/check_om_store.R` shows both modes as dry runs.
+- **Nothing in executed code names the AWS bucket or calls `aws`.** The published atlas is READ from the storage
+  host `https://storage.oceanmetrics.io` (a Cloudflare Worker over R2; `libs/paths.R` `store_base`, `atlas_http`),
+  LISTED through `msens::storage_list()` (the host's JSON listing, or `rclone lsf` of the R2 remote where the
+  wrapper exists), and DELETED from only through `libs/store_delete.R` (`rclone delete` on the R2 remote, dry run
+  by default; `scripts/store_gc.R` and `scripts/prune_legacy_native.R`, Ben's go). `s3_atlas` in `libs/paths.R` is
+  a key root spelled as an `s3://` URI of the R2 bucket, never an address to read. `Rscript scripts/check_no_s3.R`
+  fails on any new line that names the retired bucket, an `amazonaws.com` host or the AWS CLI; its allow-list
+  (OBIS open data, the migration's one-off tools, the parity gate) says why each exception stays and when it goes.
+  `Rscript scripts/test_r2_only.R` asserts the switch, the delete rules, the server pull and the repoint rewrites
+  on fixtures. `repoint_storage_host.qmd` moved each release's manifest, bundle and pointer tables to the storage
+  host; `repoint_leftovers.qmd` does the same for the objects it missed (`score_cog.parquet`, `cog_3857.parquet`,
+  the published `serve.duckdb`, the static `stac/` tree).
 
 ### One app, every version (2026-08)
 

@@ -1,0 +1,252 @@
+---
+title: "Repoint the leftover published objects that still name the AWS origin"
+editor_options:
+  chunk_output_type: console
+---
+
+R2 is the only store (2026-12). `repoint_storage_host.qmd` rewrote the manifest, the bundle and the pointer
+tables of every release from the AWS origin to the storage host. Four classes of published object were outside
+its plan and still carry the old host. This notebook is that notebook's sibling for them:
+
+| class | objects | what names the old host |
+|---|---|---|
+| `score_cog` | `{ver}/tables/score_cog.parquet` of every release that publishes one | column `cog_url` |
+| `cog_3857` | `tables/cog_3857.parquet` (the root table) and `{ver}/tables/cog_3857.parquet` | column `url` |
+| `serve_duckdb` | `{ver}/serve/serve.duckdb` | the SQL of its views: HTTPS tables, and `model_cell` by an `s3://` glob |
+| `stac` | every `*.json` under `stac/` (a static tree of v7) | `href`s, plain and percent-encoded inside tile links |
+
+Each object is fetched **from the storage host**, rewritten by a function of `libs/repoint.R` (each one asserts
+its own result: same rows, same columns, nothing but the host changed; a view is validated against its new
+source when it is created), checked (rewritten URLs answer on the storage host; rewritten views answer a query),
+and published through `om_publish()` (`libs/om_publish.R`; the stores of `OM_STORE`). The rules of the rewrites
+are asserted on fixtures by `scripts/test_r2_only.R`.
+
+**Dry run by default.** `LEFTOVER_PUBLISH=1` uploads; without it the publisher runs its own dry run and nothing
+is written to a store. `LEFTOVER_CLASSES=score_cog,cog_3857` chooses the classes (default: all four);
+`LEFTOVER_VERS=v7,v7b` limits the releases (default: every registered one; the root table and the STAC tree are
+not release-scoped and are always in their class); `REPOINT_FROM` / `REPOINT_TO` are the hosts and
+`REPOINT_FROM_S3` the bucket of the `s3://` glob; `REPOINT_SAMPLE` the number of URLs per table that are
+HEAD-requested (default 200). A failed check is reported in a dry run and **stops** a publishing run before the
+first upload.
+
+This is a one-off maintenance notebook, not a pipeline target: it has no `msens:` block on purpose.
+
+## Setup
+
+```{r}
+#| label: setup
+librarian::shelf(dplyr, glue, knitr, logger, jsonlite, DBI, duckdb, fs, MarineSensitivity/msens, quiet = TRUE)
+source(here::here("libs/paths.R"))
+source(here::here("libs/om_publish.R"))
+source(here::here("libs/repoint.R"))
+stopifnot("msens >= 0.73.0 (model_cell_urls, the storage-host listing)" = packageVersion("msens") >= "0.73.0")
+
+from_host <- sub("/+$", "", Sys.getenv("REPOINT_FROM", "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public"))
+from_s3   <- sub("/+$", "", Sys.getenv("REPOINT_FROM_S3", sub("^https://[^/]+/", "s3://", from_host)))
+to_host   <- sub("/+$", "", Sys.getenv("REPOINT_TO", store_base))
+classes   <- trimws(strsplit(Sys.getenv("LEFTOVER_CLASSES", "score_cog,cog_3857,serve_duckdb,stac"), ",")[[1]])
+do_pub    <- identical(Sys.getenv("LEFTOVER_PUBLISH"), "1")
+n_sample  <- as.integer(Sys.getenv("REPOINT_SAMPLE", "200"))
+registry  <- msens::atlas_versions(refresh = TRUE)
+vers      <- if (nzchar(Sys.getenv("LEFTOVER_VERS"))) trimws(strsplit(Sys.getenv("LEFTOVER_VERS"), ",")[[1]]) else registry$ver
+root      <- "marine-atlas"
+stage     <- path(path_expand(dir_big), "_repoint_leftovers")          # a literal ~ never reaches curl
+stopifnot("LEFTOVER_CLASSES names known classes" = all(classes %in% c("score_cog", "cog_3857", "serve_duckdb", "stac")),
+          "LEFTOVER_VERS names registered versions" = all(vers %in% registry$ver),
+          "the hosts must differ" = from_host != to_host)
+if (do_pub) { ready <- om_publish_ready(); if (!isTRUE(as.logical(ready))) stop("LEFTOVER_PUBLISH=1 but the publisher is not usable here: ", paste(attr(ready, "why"), collapse = "; ")) }
+if (dir_exists(stage)) dir_delete(stage)
+log_info("leftovers {paste(classes, collapse = ',')}: {from_host} ({from_s3}) -> {to_host}; publish={do_pub} ({om_store_label()}); sample={n_sample}")
+
+curl <- function(args) { out <- suppressWarnings(system2("curl", args, stdout = TRUE, stderr = TRUE)); st <- attr(out, "status"); structure(out, status = if (is.null(st)) 0L else st) }
+get_file <- function(url, dest) {
+  dir_create(path_dir(dest))
+  st <- curl(c("-sS", "-f", "--compressed", "--retry", "3", "-o", shQuote(dest), shQuote(url)))
+  if (attr(st, "status") != 0) stop(glue("fetch failed: {url}: {paste(st, collapse = ' ')}"))
+  dest
+}
+# paced under the host's anonymous tier (1,200 requests a minute per address), retried on a transient answer
+head_ok <- function(url) {
+  Sys.sleep(0.07)
+  for (i in 1:3) { code <- curl(c("-s", "-o", "/dev/null", "-I", "-w", "%{http_code}", shQuote(url)))[1]
+    if (identical(code, "200")) return(TRUE); if (!code %in% c("000", "429", "500", "502", "503", "504")) return(FALSE); Sys.sleep(2 * i) }
+  FALSE
+}
+urls_in <- function(x) { u <- character(); walk <- function(y) { if (is.list(y)) lapply(y, walk) else if (is.character(y)) u <<- c(u, y[grepl("^https?://", y)]); invisible() }; walk(x); unique(u) }
+is_object <- function(u) startsWith(u, paste0(to_host, "/")) & grepl("\\.[A-Za-z0-9]+$", u)   # a key with an extension: not a folder, not another site
+```
+
+## Plan: the objects of each class that exist on the storage host
+
+```{r}
+#| label: plan
+plan <- list()
+add  <- function(class, kind, ver, key) plan[[length(plan) + 1]] <<- tibble(class = class, kind = kind, ver = ver, key = as.character(key))
+for (v in vers) {
+  if ("score_cog" %in% classes    && head_ok(glue("{to_host}/{root}/{v}/tables/score_cog.parquet"))) add("score_cog", "parquet", v, glue("{root}/{v}/tables/score_cog.parquet"))
+  if ("cog_3857" %in% classes     && head_ok(glue("{to_host}/{root}/{v}/tables/cog_3857.parquet")))  add("cog_3857", "parquet", v, glue("{root}/{v}/tables/cog_3857.parquet"))
+  if ("serve_duckdb" %in% classes && head_ok(glue("{to_host}/{root}/{v}/serve/serve.duckdb")))       add("serve_duckdb", "duckdb", v, glue("{root}/{v}/serve/serve.duckdb"))
+}
+if ("cog_3857" %in% classes && head_ok(glue("{to_host}/{root}/tables/cog_3857.parquet"))) add("cog_3857", "parquet", "(root)", glue("{root}/tables/cog_3857.parquet"))
+if ("stac" %in% classes) {
+  k <- msens::storage_list(glue("{root}/stac/"), base = to_host, via = "host")$key
+  k <- k[grepl("\\.json$", k)]
+  if (length(k)) for (x in k) add("stac", "json", "(stac)", x)
+}
+plan <- bind_rows(plan)
+stopifnot("the plan names at least one object (are the classes published at all?)" = nrow(plan) > 0)
+kable(plan |> count(class, kind, name = "objects"), caption = glue("objects to inspect on {to_host}"))
+```
+
+## Fetch and rewrite
+
+```{r}
+#| label: rewrite
+view_sql <- function(f) { con <- dbConnect(duckdb(f, read_only = TRUE)); on.exit(dbDisconnect(con, shutdown = TRUE))
+  dbGetQuery(con, "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name") }
+res <- list()
+for (i in seq_len(nrow(plan))) {
+  p <- plan[i, ]; src <- get_file(glue("{to_host}/{p$key}"), path(stage, "src", p$key)); out <- path(stage, "out", p$key)
+  r <- switch(p$kind,
+    parquet = { x <- repoint_parquet(src, out, from_host, to_host)
+      tibble(n_total = x$rows, n_change = if (length(x$cols)) max(x$cols) else 0L, unit = "rows", detail = paste(names(x$cols), collapse = ",")) },
+    json = { n <- repoint_json(src, out, from_host, to_host)
+      txt <- readLines(src, warn = FALSE)
+      tibble(n_total = sum(lengths(regmatches(txt, gregexpr("https?://", txt)))), n_change = n, unit = "urls", detail = "") },
+    duckdb = { v0 <- view_sql(src)
+      n_http <- sum(grepl(paste0(from_host, "/"), v0$sql, fixed = TRUE)); n_s3 <- sum(grepl(paste0(from_s3, "/"), v0$sql, fixed = TRUE))
+      n_loc  <- sum(grepl("read_parquet\\(\\s*'(~|/)", v0$sql))                  # a view over a path of the build machine: reads nowhere else
+      mc_sql <- if (n_s3 > 0) msens::model_cell_view_sql(msens::model_cell_urls(glue("{to_host}/{root}/{p$ver}"))) else NULL
+      if (n_http + n_s3 > 0) repoint_duckdb_views(src, out, from_host, to_host, from_s3 = from_s3, model_cell_sql = mc_sql, pre = "INSTALL httpfs; LOAD httpfs;")
+      else { dir_create(path_dir(out)); file_copy(src, out, overwrite = TRUE) }
+      tibble(n_total = nrow(v0), n_change = n_http + n_s3, unit = "views", detail = glue("{n_http} https, {n_s3} s3 glob, {n_loc} local-path (kept)")) })
+  res[[i]] <- bind_cols(p, r)
+  log_info("{p$class} {p$key}: {r$n_change} of {r$n_total} {r$unit} rewritten {r$detail}")
+}
+rewritten <- bind_rows(res)
+kable(rewritten |> select(class, ver, key, n_total, n_change, unit, detail), caption = "what a publish would change, per object")
+```
+
+## Check: the rewritten objects work on the storage host
+
+A rewritten table's URLs (a sample of `REPOINT_SAMPLE` distinct ones per table; every one of a JSON file) are
+HEAD-requested on the storage host. A rewritten view database is opened read-only and every rewritten view
+answers one row; `model_cell` answers a query for one model, which opens one partition of its file list.
+
+```{r}
+#| label: check
+chk <- list()
+for (i in which(rewritten$n_change > 0)) {
+  p <- rewritten[i, ]; out <- path(stage, "out", p$key)
+  r <- switch(p$kind,
+    parquet = { con <- dbConnect(duckdb()); cols <- strsplit(p$detail, ",")[[1]]
+      u <- unique(unlist(lapply(cols, \(cc) dbGetQuery(con, glue("SELECT DISTINCT \"{cc}\" AS u FROM read_parquet('{out}') WHERE starts_with(\"{cc}\", '{to_host}/')"))$u)))
+      dbDisconnect(con, shutdown = TRUE)
+      set.seed(11); s <- if (length(u) > n_sample) sample(u, n_sample) else u; s <- s[is_object(s)]
+      ok <- vapply(s, head_ok, logical(1)); tibble(checked = length(s), of = length(u), failed = sum(!ok), first_failure = if (any(!ok)) s[!ok][1] else "") },
+    json = { u <- urls_in(fromJSON(out, simplifyVector = FALSE)); u <- u[is_object(u)]
+      ok <- vapply(u, head_ok, logical(1)); tibble(checked = length(u), of = length(u), failed = sum(!ok), first_failure = if (any(!ok)) u[!ok][1] else "") },
+    duckdb = { con <- dbConnect(duckdb(out, read_only = TRUE)); dbExecute(con, "INSTALL httpfs; LOAD httpfs;")
+      v <- dbGetQuery(con, "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal ORDER BY view_name")
+      v <- v[grepl(paste0(to_host, "/"), v$sql, fixed = TRUE), ]
+      one <- function(nm) tryCatch({
+        if (nm == "model_cell") { id <- as.integer(sub(".*mdl_id=([0-9]+)/.*", "\\1", regmatches(v$sql[v$view_name == nm], regexpr("mdl_id=[0-9]+/", v$sql[v$view_name == nm]))))
+          dbGetQuery(con, glue("SELECT count(*) n FROM model_cell WHERE mdl_id = {id}"))$n > 0
+        } else nrow(dbGetQuery(con, glue("SELECT * FROM \"{nm}\" LIMIT 1"))) == 1 }, error = function(e) FALSE)
+      ok <- vapply(v$view_name, one, logical(1)); dbDisconnect(con, shutdown = TRUE)
+      tibble(checked = length(ok), of = length(ok), failed = sum(!ok), first_failure = if (any(!ok)) names(ok)[!ok][1] else "") })
+  chk[[length(chk) + 1]] <- bind_cols(p |> select(class, ver, key), r)
+}
+checks <- bind_rows(chk)
+if (nrow(checks)) for (j in which(checks$failed > 0)) log_warn("{checks$key[j]}: {checks$failed[j]} of {checks$checked[j]} checks FAILED (first: {checks$first_failure[j]})")
+kable(checks, caption = glue("checks on {to_host} (URLs answered / views answered)"))
+if (do_pub) stopifnot("every check passes before a publish" = !nrow(checks) || all(checks$failed == 0))
+```
+
+## Summary per class
+
+```{r}
+#| label: summary
+by_class <- rewritten |> group_by(class, unit) |>
+  summarise(objects = n(), objects_to_change = sum(n_change > 0), n_total = sum(n_total), n_change = sum(n_change), .groups = "drop") |>
+  left_join(if (nrow(checks)) checks |> group_by(class) |> summarise(checked = sum(checked), failed = sum(failed), .groups = "drop") else tibble(class = character(), checked = integer(), failed = integer()), by = "class") |>
+  mutate(gate = case_when(n_change == 0 ~ "nothing to do", is.na(failed) ~ "-", failed == 0 ~ "PASS", TRUE ~ "FAIL"))
+kable(by_class, caption = if (do_pub) "published" else "DRY RUN: what LEFTOVER_PUBLISH=1 would change")
+```
+
+## Publish through om-publish (`LEFTOVER_PUBLISH=1`)
+
+Only objects that change are published, each to its own key: a table or a view database as one file to its
+folder, the STAC files as a staged tree that mirrors their keys. Nothing here is an edge-immutable key (none is
+named by a content hash), so the publisher's exit 3 would mean a wrong prefix and stops the render. Without the
+flag the same calls run as the publisher's dry run.
+
+```{r}
+#| label: publish
+todo <- rewritten |> filter(n_change > 0)
+pub  <- list()
+for (i in which(todo$kind %in% c("parquet", "duckdb"))) {
+  p <- todo[i, ]
+  om_publish(path(stage, "out", p$key), path_dir(p$key), really = do_pub, what = p$key)
+  pub[[length(pub) + 1]] <- tibble(class = p$class, key = p$key, published = do_pub)
+}
+st <- todo |> filter(kind == "json")
+if (nrow(st)) {
+  sdir <- path(stage, "pub", "stac"); dir_create(sdir)
+  for (k in st$key) { d <- path(sdir, sub(glue("^{root}/stac/"), "", k)); dir_create(path_dir(d)); file_copy(path(stage, "out", k), d, overwrite = TRUE) }
+  om_publish(sdir, glue("{root}/stac"), really = do_pub, type = "json=application/json", what = "stac tree")
+  pub[[length(pub) + 1]] <- tibble(class = "stac", key = glue("{root}/stac/ ({nrow(st)} files)"), published = do_pub)
+}
+kable(bind_rows(pub), caption = if (do_pub) glue("published through om-publish ({om_store_label()})") else "om-publish DRY RUN (LEFTOVER_PUBLISH=1 uploads)")
+```
+
+## Local copies follow the publish
+
+A release's `tables/` folder on this machine is what a later `RELEASE_S3_TABLES=1` publishes again, so a local
+`score_cog.parquet` or `cog_3857.parquet` that still names the old host would put it back. After a real publish
+the rewritten table replaces the local copy; a dry run only reports which local copies name the old host.
+
+```{r}
+#| label: local
+loc <- rewritten |> filter(kind == "parquet", ver != "(root)") |>
+  mutate(local = as.character(path(path_expand(dir_big), ver, "marine-atlas", sub(glue("^{root}/[^/]+/"), "", key)))) |>
+  filter(file_exists(local))
+if (nrow(loc)) {
+  con <- dbConnect(duckdb())
+  loc$local_old_host_rows <- vapply(seq_len(nrow(loc)), \(i) { cols <- strsplit(loc$detail[i], ",")[[1]]; if (!length(cols)) return(0)
+    max(vapply(cols, \(cc) tryCatch(dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{loc$local[i]}') WHERE starts_with(\"{cc}\", '{from_host}/')"))$n, error = function(e) NA_real_), numeric(1))) }, numeric(1))
+  dbDisconnect(con, shutdown = TRUE)
+  loc$replaced <- FALSE
+  if (do_pub) for (i in which(loc$n_change > 0)) { file_copy(path(stage, "out", loc$key[i]), loc$local[i], overwrite = TRUE); loc$replaced[i] <- TRUE }
+  kable(loc |> select(class, ver, local, local_old_host_rows, replaced), caption = "local copies of the rewritten tables")
+} else cat("no local copy of a rewritten table on this machine\n")
+```
+
+## Gate after the publish: no published object names the old host
+
+```{r}
+#| label: gate
+if (do_pub) {
+  left <- vapply(seq_len(nrow(todo)), \(i) { p <- todo[i, ]
+    f <- get_file(glue("{to_host}/{p$key}?cb={as.integer(Sys.time())}"), path(stage, "after", p$key))
+    switch(p$kind,
+      json    = repoint_n(readLines(f, warn = FALSE), from_host),
+      parquet = { con <- dbConnect(duckdb()); on.exit(dbDisconnect(con, shutdown = TRUE))
+        sum(vapply(strsplit(p$detail, ",")[[1]], \(cc) dbGetQuery(con, glue("SELECT count(*) n FROM read_parquet('{f}') WHERE {.repoint_sql_has(paste0('\"', cc, '\"'), from_host)}"))$n, numeric(1))) },
+      duckdb  = { v <- view_sql(f); sum(repoint_n(v$sql, from_host) > 0) + sum(grepl(paste0(from_s3, "/"), v$sql, fixed = TRUE)) }) }, numeric(1))
+  kable(tibble(key = todo$key, old_host_left = left), caption = "re-read from the storage host after the publish")
+  stopifnot("no published leftover names the old host" = all(left == 0))
+} else cat("dry run: nothing was published, so there is nothing to re-read\n")
+```
+
+## Manifest
+
+```{r}
+#| label: manifest
+f_man <- here::here("data/manifests/repoint_leftovers.json")
+m <- list(target = "repoint_leftovers", from = from_host, to = to_host, published = do_pub, store = om_store(),
+          rendered = format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"), classes = classes,
+          by_class = by_class |> select(class, unit, objects, objects_to_change, n_total, n_change, checked, failed, gate),
+          objects = rewritten |> select(class, ver, key, unit, n_total, n_change, detail))
+write_json(m, f_man, auto_unbox = TRUE, pretty = TRUE, na = "null")
+```
