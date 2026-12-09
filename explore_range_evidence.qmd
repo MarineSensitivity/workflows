@@ -1,0 +1,1244 @@
+---
+title: "Range evidence for the OBIS-SDM round: where to draw the background and where to keep the map"
+subtitle: "IUCN ranges, US critical habitat, WoRMS documented distributions, FAO-area lists and occurrence records compared by taxonomic component, with a rule for the background area and the final mask of each of the 19,034 gap-fill species"
+author: "Ben Best"
+date: "2026-12-09"
+msens:
+  target_name: explore_range_evidence
+  workflow_type: explore
+  dependency: [ingest_aquamaps, ingest_rng_iucn]
+  output: data/explore/range_evidence_rules.csv
+format: html
+bibliography: explore_range_evidence.bib
+link-citations: true
+editor_options:
+  chunk_output_type: console
+---
+
+<!--
+READ-ONLY against the pipeline: reads dist/dataset=rng_iucn and the US polygon datasets of the current version (MS_VER,
+default v11), its merge.duckdb (taxon, taxon_model) and sdm.duckdb (cell.in_usa), am.duckdb, the speciesgrids store built
+by explore_obis-sdm.qmd, the WoRMS ChecklistBank export and the Costello realms shapefile of the OBIS pipeline. Nothing in
+the version is written.
+
+HTTP CACHES (kept across REDO_EXPLORE=1, never rebuilt unless deleted by hand):
+  {dir_raw}/marineregions.org/gazetteer/{rec,geom}/{MRGID}.json   one gazetteer record and one geometry per place (about 4,700 places, 3 GB)
+  {dir_raw}/fishbase.org/v25.04/{fb,slb}_{faoareas,synonyms}.parquet
+  {dir_big}/explore/range_evidence/obis05/{pred,mask,thr}/        published OBIS models read at 0.5 degrees from their COG overviews
+RANGE_EV_NO_FETCH=1 renders from what the caches hold and fetches nothing (the place-coverage table says how much that is).
+RANGE_EV_OBIS_CORES sets the parallel readers of the OBIS models (default 8). BUILD_MEMORY_GB (6), BUILD_THREADS (4).
+
+DERIVED CACHES under {dir_big}/explore/range_evidence/*.parquet: a re-render reads them; REDO_EXPLORE=1 rebuilds them.
+Outputs in data/explore/: range_evidence_rules.csv, range_evidence_agreement.csv, range_evidence_pieces.csv,
+range_evidence_species.csv and range_evidence_species_piece.csv.gz (the table a pipeline run reads).
+-->
+
+## Why
+
+The OBIS-SDM round fits a presence-background model for each of the 19,034 gap-fill species and predicts it over the
+whole ocean. Two choices per species decide how much of that prediction is believable:
+
+1. **the background area**: where the model is shown "available ocean without a record". Too wide and the model learns
+   the difference between ocean basins and scores a high AUC that means little; too narrow and it never sees the
+   conditions that bound the species [@barve2011; @vanderwal2009; @acevedo2012].
+2. **the final mask**: where the predicted surface is kept. A correlative model calls every environmentally similar
+   coast suitable, including oceans the species has never reached.
+
+The merge already clips a model to an expert range where one exists (IUCN, FWS, SWOT, the NMFS DPS surfaces) and adds
+critical habitat. About nine in ten of the gap-fill species have no expert range. For them the candidates are coarser:
+the WoRMS "documented distribution" (named places of the Marine Regions gazetteer), the FAO major fishing areas that
+AquaMaps and FishBase / SeaLifeBase list per species, and the occurrence records themselves. This notebook measures
+each of them against the IUCN ranges we do have, by taxonomic component, asks what to do when they disagree, and writes
+the rule and the per-species table the pipeline run reads.
+
+The round-1 proposal (Task 2) already commits to the shape of the answer: range-less species are "bounded by their WoRMS
+documented distribution ..., by ocean basin or FAO area and never where OBIS has records, since entries say where a species
+is checklisted, not where it lives". This notebook is the evidence for that sentence and the rule that implements it.
+
+```{mermaid}
+flowchart LR
+  iucn["IUCN ranges<br/>rng_iucn, the reference"] --> grid["0.5 degree grid<br/>79 pieces =<br/>FAO area x realm"]
+  us["US polygons<br/>critical habitat, core areas,<br/>DPS, FWS and SWOT ranges"] --> grid
+  worms["WoRMS documented distributions<br/>Marine Regions places"] --> grid
+  fao["FAO-area lists<br/>AquaMaps, FishBase, SeaLifeBase"] --> grid
+  occ["OBIS + GBIF records<br/>speciesgrids"] --> grid
+  grid --> agree["agreement<br/>P(in range) by which<br/>sources name a piece"]
+  grid --> rules["candidate rules<br/>range kept, false pieces,<br/>US omission"]
+  obis["559 published OBIS models<br/>with an IUCN range"] --> masks["masks scored on<br/>real model output"]
+  rules --> masks
+  agree --> out["per species x piece:<br/>tier for background and mask"]
+  rules --> out
+  masks --> out
+```
+
+## What the literature says
+
+Two research passes (the background extent; constraining the final map) verified `r length(readLines(here::here("explore_range_evidence.bib")) |> grep(pattern = "^@", value = TRUE))`
+references against Crossref; only claims read from an abstract, full text or source code are repeated here.
+
+### The background area
+
+- The area a model should be trained on is **M**, the region the species could have reached, not the whole study region
+  and not the suitable region [@soberon2005; @barve2011].
+- **Extent changes the model and inflates AUC.** AUC rises with extent because distant background is easy to tell from
+  presences [@lobo2008]. Enlarging the background raised discrimination in the training area and lowered both
+  discrimination and calibration in the species' core area: "large [backgrounds] make models demonstrate high
+  discriminatory power but are barely informative" [@acevedo2012]. Twelve Wet Tropics species did best at an intermediate
+  extent, and wide extents gave simpler models carried by about two variables [@vanderwal2009]. A model trained on the
+  region around the species transferred better than one trained on the large region [@anderson2010].
+- **The direction is not settled.** With 100 virtual species the calibration area explained about half the variance in
+  functional accuracy and larger areas generally did better, with large differences among species [@luna2024].
+- **Biogeographic regions are the best-evaluated way to draw M.** A review of 129 papers and a test of seven methods on 31
+  species found regions holding the records and dispersal simulation the best evaluated, and recommends regions as simple
+  and operational [@rojassoto2024]. All of it is terrestrial. Stacked models over-predict richness unless each species is
+  given its own accessible area [@cooper2018], and distance constraints cut over-prediction without raising
+  under-prediction in a 40 virtual species test [@mendes2020].
+- **Sampling bias is a separate lever.** Background drawn with the same bias as the records (target group) corrects what
+  extent cannot [@phillips2009]; in the one marine test (six cold-water corals) the kind of background mattered more than
+  the algorithm or the number of points [@tong2023].
+- **What the marine pipelines do.** The OBIS / MPA Europe pipeline fits inside the Costello et al. [-@costello2017] realms
+  that hold a record plus any realm within 0.2 degrees of one, cut to the depth range of the records plus 50 m, predicts
+  everywhere, and ships masks beside the map [@principe2023; read from the `iobis/mpaeu_sdm` code]. One record in a far
+  realm adds the whole realm. AquaMaps keeps occurrence cells only inside the species' FAO areas or bounding box and clips
+  the map to them [@kaschner2006; @ready2010]. AquaX buffers the expert range by 1 degree, and keeps a province only when it
+  holds at least 3.3 % of the records, which is its guard against stray records [@reygondeau2026].
+- **No marine study varies the background extent across many species.** That gap is why the rules below are scored on
+  our own data.
+
+### Constraining the final map
+
+- **O'Hara et al. (2017) is the direct precedent**: 2,330 species mapped by both AquaMaps and IUCN, mean overlap 63 %, only
+  22 % well aligned (mammals, tunas, billfishes). IUCN coral ranges run into deep water (clipping to 200 m removed 48 % of
+  their area). FAO areas are "defined for statistical purposes", and 3,208 Indo-Pacific species end on the boundary of FAO
+  area 77. Whether AquaMaps is cut at probability 0.5 or above zero moved a published conservation result five-fold
+  [@ohara2017].
+- **Expert ranges err by including, not by excluding.** Birds occupy 40 to 70 % of their range polygon at survey scale
+  [@jetz2008; @hurlbert2007]; for butterflies "deviance outside of expert maps was extremely low" [@mainali2020]; 95 % of
+  amphibian records fall inside the polygon or within 31 km of it, though fit drops to 57 to 64 % in poorly known regions
+  [@ficetola2014]. Clipping a model to an expert range therefore costs little true range. Where the range is incomplete it
+  does cost: the buffered range in AquaX misses verified records of some species [@reygondeau2026].
+- **Expert ranges added to marine models stop predictions crossing barriers** (196 groupers and seahorses) [@zhang2025], and
+  the best integrations use distance to the range as a soft term rather than a hard clip [@merow2017; @oeser2024].
+- **Coarse regions used as ranges rarely miss.** Ecoregion-based range maps of 624 butterflies had very high sensitivity
+  and beat other surrogates for species with under 100 records [@pinkert2023].
+- **Records are not clean evidence.** Aggregated Caribbean shore-fish records held large-scale errors for over a third of
+  species [@robertson2008], and sampling gaps inside real ranges are systematic at low latitudes [@menegotto2018].
+- **Omission and commission trade off**, and the operating point should follow the cost of each error
+  [@rondinini2006; @guillera2015].
+- **Nobody has validated WoRMS distributions, FishBase lists or FAO-area lists as range evidence, or tested union against
+  intersection for such lists.** The sections below do both.
+
+## Sources of range evidence
+
+| source | grain | key | licence | here |
+|---|---|---|---|---|
+| IUCN Red List ranges | polygon | IUCN id | IUCN terms | the reference (`rng_iucn`) |
+| NMFS / FWS critical habitat, NMFS core areas and DPS surfaces, FWS and SWOT ranges | polygon | species | US government, SWOT CC BY | added to the expert tier |
+| WoRMS documented distributions (ChecklistBank dataset 2011) | named place (Marine Regions MRGID) | AphiaID | CC BY | scored |
+| AquaMaps 1.0 `FAOAreas` (`hspen`) | FAO major area list | SpeciesID | CC BY-NC | scored |
+| FishBase / SeaLifeBase `faoareas` v25.04, with native / introduced status | FAO major area list | SpecCode, AphiaID via `synonyms` | CC BY-NC | scored (new) |
+| OBIS + GBIF records (speciesgrids) | 0.05 degree cell | AphiaID | per dataset | scored |
+| Costello et al. (2017) marine realms | 30 polygons | realm number | CC BY | the unit of the OBIS background |
+| FAO major fishing areas | 19 polygons | `F_CODE` | CC BY 4.0 | already in the gazetteer (`fao_major_areas`) |
+
+Sources found by the inventory and not used yet: FishBase / SeaLifeBase `ecosystem` (MEOW and LME lists for 12,934 fish
+species) and `country` lists; 924 FAO species distribution polygons (keyed on the ASFIS code); the OBIS checklist API by
+area; WRiMS for introduced ranges (ChecklistBank dataset 26853); NOAA Essential Fish Habitat and cetacean Biologically
+Important Areas (both already in the gazetteer as layers, not per species here). The FishBase family is CC BY-NC: the
+lists are used here as evidence and are not redistributed.
+
+## Method in one page
+
+- **Grid.** Everything is brought to AquaMaps' 0.5 degree ocean cells (177,869). Each cell has an FAO major area and a
+  Costello realm; their 79 intersections are the **pieces** ("FAO 31, realm 12"). A piece is the smallest unit both an
+  FAO-area list and a realm-based background can speak about.
+- **Reference.** The IUCN range of a taxon, as the share of each 0.5 degree cell it covers. A piece is *in range* when it
+  holds at least 1 % of the taxon's range area or the range covers at least 2 % of the piece, so a sliver across a boundary
+  does not count.
+- **Evidence per taxon and piece.**
+  - Records: at least one OBIS or GBIF record cell, with the share of the taxon's record cells the piece holds.
+  - FAO list: the piece lies in an FAO area that AquaMaps lists, or that FishBase / SeaLifeBase lists as native or endemic.
+  - WoRMS: a documented place (status not excluded, doubtful or uncertain) has at least 10 % of its ocean cells in the
+    piece. A nation stands for the waters of its EEZ; a place without a polygon stands for the cell of its gazetteer point.
+- **Scores.** For a rule (a set of pieces per taxon): the share of the range area inside the admitted pieces (range kept),
+  the number of admitted pieces with no range (false pieces), and the share of in-range pieces touching US waters that the
+  rule drops (US omission). The IUCN range is the reference, not the truth: it over-includes, so "false piece" is an upper
+  bound on error and "range kept" is the firmer number.
+- **Real models.** The same masks are applied to the 0.5 degree footprint (suitability at or above the model's P10
+  threshold) of every published OBIS model whose taxon has an IUCN range.
+
+## Setup
+
+```{r}
+#| label: setup
+#| message: false
+
+librarian::shelf(
+  arrow, DBI, dplyr, duckdb, fs, ggplot2, ggrepel, glue, here, knitr, patchwork, purrr, readr, rnaturalearth,
+  scales, sf, stringr, terra, tibble, tidyr, quiet = TRUE)
+options(readr.show_col_types = FALSE, dplyr.summarise.inform = FALSE)
+source(here("libs/paths.R"))            # ver, dir_big, dir_big_v, dir_raw, am_db
+source(here("libs/vars.R"))             # .flag()
+source(here("libs/range_evidence.R"))   # re_*: marine regions fetch, 0.5-degree helpers
+sf_use_s2(FALSE)
+
+# parameters ----
+redo      <- .flag("REDO_EXPLORE")                          # rebuild every cache below (the http caches are kept)
+mem_gb    <- Sys.getenv("BUILD_MEMORY_GB", "6")
+n_thr     <- Sys.getenv("BUILD_THREADS", "4")
+n_obis    <- as.integer(Sys.getenv("RANGE_EV_OBIS_CORES", "8"))   # parallel http readers of the published OBIS models
+min_range <- 0.01     # a piece is "in range" when it holds >= 1 % of the species' range area ...
+min_piece <- 0.02     # ... or the range covers >= 2 % of the piece
+min_share <- 0.033    # a record piece stands on its own when it holds >= 3.3 % of the taxon's record cells (the AquaX province threshold)
+min_place <- 0.10     # a documented place counts in a piece that holds >= 10 % of the place's ocean cells ...
+status_no <- c("excluded", "doubtful", "Uncertain", "Absent", "Recorded in error", "Eradicated", "Extirpated", "Not specified",
+               "In captivity/cultivated", "Detected in invasion pathway", "Eradication unconfirmed")   # WoRMS occurrenceStatus values that are not evidence of presence
+no_fetch  <- .flag("RANGE_EV_NO_FETCH")                     # offline: use only what the http caches already hold
+
+# paths ----
+dir_dist  <- path_expand(glue("{dir_big_v}/marine-atlas/dist"))
+f_merge   <- path_expand(glue("{dir_big_v}/marine-atlas/merge.duckdb"))
+f_sdm     <- path_expand(glue("{dir_big_v}/sdm.duckdb"))
+f_am_db   <- path_expand(am_db)
+f_sg      <- path_expand(glue("{dir_big}/speciesgrids_global05.duckdb"))      # OBIS + GBIF records per species x global05 cell, and the gap-fill universe (table us)
+dir_cb    <- path_expand(glue("{dir_raw}/marinespecies.org/checklistbank.org_dataset-2011_v2026-07-02"))
+dir_mr    <- path_expand(glue("{dir_raw}/marineregions.org/gazetteer"))       # http cache: one json per MRGID
+dir_fb    <- path_expand(glue("{dir_raw}/fishbase.org/v25.04"))               # FishBase / SeaLifeBase v25.04 tables (rfishbase's parquet snapshot)
+f_ob_list <- path_expand(glue("{dir_raw}/obis-maps/species_files.parquet"))   # the published OBIS models' file list
+f_realms  <- path_expand(Sys.getenv("OG_REALMS_SHP", "~/Github/iobis/mpaeu_sdm/data/shapefiles/MarineRealms_BO.shp"))
+f_eez     <- path_expand(Sys.getenv("PLACES_MR_EEZ", "~/data/oceanmetrics/places-internal/mr_eez/places.parquet"))
+dir_re    <- path_expand(glue("{dir_big}/explore/range_evidence"))
+dir_ob    <- glue("{dir_re}/obis05")
+dir_tmp   <- path_expand(glue("{dir_big}/tmp_explore"))
+dir_out   <- here("data/explore")
+dir_create(c(dir_re, dir_ob, dir_tmp, dir_out, dir_mr, dir_fb))
+stopifnot(
+  "dist/ of the version not found"       = dir_exists(dir_dist),
+  "merge.duckdb of the version not found" = file_exists(f_merge),
+  "am.duckdb not found"                  = file_exists(f_am_db),
+  "speciesgrids_global05.duckdb not found (explore_obis-sdm.qmd builds it)" = file_exists(f_sg),
+  "WoRMS ChecklistBank export not found" = file_exists(glue("{dir_cb}/distribution.txt")),
+  "Costello realms shapefile not found (scripts/og/fetch_pipeline_data.sh)" = file_exists(f_realms))
+
+con <- dbConnect(duckdb())
+dbExecute(con, glue("SET memory_limit='{mem_gb}GB'"))
+dbExecute(con, glue("SET threads={n_thr}"))
+dbExecute(con, glue("SET temp_directory='{dir_tmp}'"))
+dbExecute(con, "SET preserve_insertion_order=false")
+dbExecute(con, glue("ATTACH '{f_merge}' AS mg (READ_ONLY)"))
+dbExecute(con, glue("ATTACH '{f_am_db}' AS am (READ_ONLY)"))
+dbExecute(con, glue("ATTACH '{f_sg}'    AS sg (READ_ONLY)"))
+idx05 <- re_idx05_sql("cell_id")
+cache <- \(name) glue("{dir_re}/{name}.parquet")
+have  <- \(name) !redo && file_exists(cache(name))
+# a cached table: built by `sql` (or `fun`) when missing, then registered as a view of its parquet
+tbl_cache <- function(name, sql = NULL, fun = NULL) {
+  if (!have(name)) {
+    if (!is.null(sql)) dbExecute(con, glue("COPY ({sql}) TO '{cache(name)}' (FORMAT parquet)"))
+    else write_parquet(fun(), cache(name))
+  }
+  dbExecute(con, glue("CREATE OR REPLACE VIEW {name} AS SELECT * FROM '{cache(name)}'"))
+  invisible(name)
+}
+FAO_NAMES <- c(
+  `18` = "Arctic Sea", `21` = "Atlantic, Northwest", `27` = "Atlantic, Northeast", `31` = "Atlantic, Western Central",
+  `34` = "Atlantic, Eastern Central", `37` = "Mediterranean and Black Sea", `41` = "Atlantic, Southwest",
+  `47` = "Atlantic, Southeast", `48` = "Atlantic, Antarctic", `51` = "Indian Ocean, Western", `57` = "Indian Ocean, Eastern",
+  `58` = "Indian Ocean, Antarctic and Southern", `61` = "Pacific, Northwest", `67` = "Pacific, Northeast",
+  `71` = "Pacific, Western Central", `77` = "Pacific, Eastern Central", `81` = "Pacific, Southwest",
+  `87` = "Pacific, Southeast", `88` = "Pacific, Antarctic")
+message(glue("explore_range_evidence: dist {dir_dist}, cache {dir_re}, redo {redo}, no_fetch {no_fetch}"))
+```
+
+## Grid, taxa and the reference ranges
+
+```{r}
+#| label: grid
+
+# the 0.5-degree analysis grid: AquaMaps' HCAF ocean cells with their FAO major area, the Costello et al. (2017)
+# realm the OBIS pipeline draws its background from, and a US flag from the atlas cell table
+tbl_cache("grid05", fun = \() {
+  hc <- dbGetQuery(con, "SELECT center_lat AS lat, center_long AS lon, ocean_area, fao_area_m AS fao FROM am.cells") |>
+    mutate(r = as.integer(round((90 - lat) / 0.5 - 0.5)), c = as.integer(round((lon + 180) / 0.5 - 0.5)), idx = r * 720L + c + 1L)
+  stopifnot("0.5-degree cells must map 1:1 to the 720 x 360 grid" = !anyDuplicated(hc$idx), !anyNA(hc$fao))
+  r05 <- re_rast05()
+  rr  <- rasterize(vect(f_realms), r05, field = "Realm")
+  # cells the realm polygons miss (the coast, south of 78.75 S) take the nearest realm
+  rr_fill <- rr
+  for (i in 1:12) { if (!anyNA(values(rr_fill)[hc$idx, 1])) break; rr_fill <- focal(rr_fill, w = 3, fun = "modal", na.policy = "only", na.rm = TRUE) }
+  hc$realm <- as.integer(values(rr_fill)[hc$idx, 1])
+  us <- dbGetQuery(con, glue("ATTACH '{f_sdm}' AS sdm (READ_ONLY); SELECT DISTINCT {idx05} AS idx FROM sdm.cell WHERE in_usa"))$idx
+  dbExecute(con, "DETACH sdm")
+  hc |> mutate(realm = coalesce(realm, 0L), in_usa = idx %in% us, piece = sprintf("%02d-%02d", fao, realm)) |>
+    select(idx, lat, lon, area_km2 = ocean_area, fao, realm, piece, in_usa)
+})
+grid05 <- dbGetQuery(con, "SELECT * FROM grid05")
+piece  <- grid05 |> group_by(piece, fao, realm) |>
+  summarise(n_cells = n(), area_km2 = sum(area_km2), lat = mean(lat), lon = mean(lon), in_usa = any(in_usa), .groups = "drop")
+dbWriteTable(con, "piece", piece, overwrite = TRUE)
+```
+
+```{r}
+#| label: taxa-truth
+
+# every WoRMS-keyed taxon of the release plus the gap-fill universe (explore_obis-sdm.qmd, table us), with component,
+# tier and which evidence each has
+tbl_cache("taxa", sql = "
+  WITH tm AS (SELECT TRY_CAST(taxon_id AS INT) AS aphia, split_part(mdl_key, '|', 1) AS ds FROM mg.taxon_model WHERE taxon_authority = 'worms'),
+  fl AS (SELECT aphia, bool_or(ds = 'rng_iucn') AS has_iucn, bool_or(ds = 'am') AS has_am,
+                bool_or(ds IN ('ch_nmfs', 'ch_fws', 'ca_nmfs', 'dps_nmfs', 'rng_fws', 'rng_turtle_swot_dps')) AS has_us_poly FROM tm GROUP BY 1),
+  t AS (SELECT TRY_CAST(taxon_id AS INT) AS aphia, any_value(scientific_name) AS species, any_value(sp_cat) AS sp_cat
+        FROM mg.taxon WHERE taxon_authority = 'worms' GROUP BY 1)
+  SELECT coalesce(t.aphia, u.aphia) AS aphia, coalesce(t.species, u.species) AS species,
+         coalesce(t.sp_cat, u.sp_cat, CASE
+           WHEN u.\"class\" IN ('Teleostei', 'Elasmobranchii', 'Holocephali', 'Myxini', 'Petromyzonti', 'Coelacanthi', 'Chondrostei', 'Holostei', 'Cladistii', 'Dipneusti') THEN 'fish'
+           WHEN u.\"class\" = 'Mammalia' THEN 'mammal'
+           WHEN u.\"class\" IN ('Hexacorallia', 'Octocorallia') THEN 'coral'
+           WHEN u.phylum IN ('Chlorophyta', 'Rhodophyta', 'Ochrophyta', 'Tracheophyta', 'Charophyta', 'Cyanobacteria', 'Haptophyta', 'Bacillariophyta') THEN 'primary_producer'
+           ELSE 'invertebrate' END) AS sp_cat,
+         u.\"class\" AS cls, u.aphia IS NOT NULL AS in_universe, u.tier,
+         coalesce(fl.has_iucn, FALSE) AS has_iucn, coalesce(fl.has_am, FALSE) AS has_am, coalesce(fl.has_us_poly, FALSE) AS has_us_poly,
+         coalesce(mp.mp_available, FALSE) AS has_ob, coalesce(u.cells_gl, 0) AS cells_gl, coalesce(u.cells_usa, 0) AS cells_usa
+  FROM t FULL JOIN sg.us u ON u.aphia = t.aphia LEFT JOIN fl ON fl.aphia = coalesce(t.aphia, u.aphia)
+  LEFT JOIN (SELECT aphia, bool_or(mp_available) AS mp_available FROM sg.mp GROUP BY 1) mp ON mp.aphia = coalesce(t.aphia, u.aphia)
+  WHERE coalesce(t.sp_cat, 'x') NOT IN ('bird', 'reptile', 'amphibian')")
+# the IUCN range of every WoRMS-keyed taxon on the 0.5-degree grid; n05 = how many of the cell's 100 global05
+# cells the range covers
+tbl_cache("truth05", sql = glue("
+  WITH m AS (SELECT mdl_key, {idx05} AS idx, count(*) AS n05 FROM read_parquet('{dir_dist}/dataset=rng_iucn/*.parquet') GROUP BY 1, 2)
+  SELECT TRY_CAST(tm.taxon_id AS INT) AS aphia, m.idx, max(m.n05)::INT AS n05
+  FROM m JOIN mg.taxon_model tm ON tm.mdl_key = m.mdl_key AND tm.taxon_authority = 'worms' GROUP BY 1, 2"))
+# critical habitat, core areas, DPS and FWS / SWOT ranges at full resolution against the IUCN range (global05 cells)
+ds_us   <- c("ch_nmfs", "ch_fws", "ca_nmfs", "dps_nmfs", "rng_fws", "rng_turtle_swot_dps")
+us_glob <- paste0("'", dir_dist, "/dataset=", ds_us, "/*.parquet'", collapse = ", ")
+tbl_cache("us_poly_cell", sql = glue("
+  SELECT TRY_CAST(tm.taxon_id AS INT) AS aphia, split_part(d.mdl_key, '|', 1) AS ds, d.cell_id
+  FROM read_parquet([{us_glob}], union_by_name = true) d
+  JOIN mg.taxon_model tm ON tm.mdl_key = d.mdl_key AND tm.taxon_authority = 'worms' GROUP BY ALL"))
+# only the IUCN files of the taxa that have a US polygon are opened
+f_iucn_us <- dbGetQuery(con, "
+  SELECT DISTINCT split_part(tm.mdl_key, '|', 2) AS id FROM mg.taxon_model tm
+  WHERE tm.taxon_authority = 'worms' AND tm.mdl_key LIKE 'rng_iucn|%' AND TRY_CAST(tm.taxon_id AS INT) IN (SELECT DISTINCT aphia FROM us_poly_cell)")$id
+f_iucn_us <- glue("{dir_dist}/dataset=rng_iucn/{f_iucn_us}.parquet"); f_iucn_us <- f_iucn_us[file_exists(f_iucn_us)]
+tbl_cache("us_poly", sql = glue("
+  WITH i AS (SELECT DISTINCT TRY_CAST(tm.taxon_id AS INT) AS aphia, d.cell_id
+             FROM read_parquet([{paste0(\"'\", f_iucn_us, \"'\", collapse = ', ')}]) d
+             JOIN mg.taxon_model tm ON tm.mdl_key = d.mdl_key AND tm.taxon_authority = 'worms'),
+  n AS (SELECT aphia, count(*) AS n_iucn FROM i GROUP BY 1)
+  SELECT p.aphia, p.ds, count(*) AS n_cells, count(i.cell_id) AS n_in_iucn, any_value(n.n_iucn) AS n_iucn
+  FROM us_poly_cell p LEFT JOIN i ON i.aphia = p.aphia AND i.cell_id = p.cell_id LEFT JOIN n ON n.aphia = p.aphia GROUP BY 1, 2"))
+tbl_cache("us_poly05", sql = glue("SELECT aphia, {idx05} AS idx, count(DISTINCT cell_id) AS n05 FROM us_poly_cell GROUP BY 1, 2"))
+# OBIS + GBIF records (speciesgrids) per taxon x 0.5-degree cell
+tbl_cache("occ05", sql = glue("
+  SELECT s.aphia, {idx05} AS idx, sum(s.records)::BIGINT AS records, count(*) AS n05
+  FROM sg.sg_cell s WHERE s.aphia IN (SELECT aphia FROM taxa) GROUP BY 1, 2"))
+```
+
+## The regional sources
+
+```{r}
+#| label: lists
+
+# AquaMaps 1.0 species preferences: the FAO areas list, the bounding box and how the native map was clipped
+tbl_cache("am_pref", sql = "
+  SELECT TRY_CAST(tm.taxon_id AS INT) AS aphia, p.sp_key, p.fao_areas, p.fao_complete, p.map_opt, p.pelagic, p.reviewed, p.expert_id,
+         p.n_most_lat, p.s_most_lat, p.w_most_long, p.e_most_long
+  FROM am.spp_prefs p JOIN mg.taxon_model tm ON tm.mdl_key = 'am|' || p.sp_key AND tm.taxon_authority = 'worms'")
+tbl_cache("fao_sp", sql = "
+  SELECT DISTINCT aphia, fao FROM (
+    SELECT aphia, TRY_CAST(trim(unnest(string_split(fao_areas, ','))) AS INTEGER) AS fao FROM am_pref)
+  WHERE fao IN (SELECT DISTINCT fao FROM grid05)")
+# WoRMS documented distributions (ChecklistBank dataset 2011), synonyms folded onto the accepted AphiaID
+tbl_cache("worms_acc", sql = glue("
+  SELECT CAST(regexp_extract(taxonID, '(\\d+)$', 1) AS INT) AS id, coalesce(CAST(regexp_extract(acceptedNameUsageID, '(\\d+)$', 1) AS INT), CAST(regexp_extract(taxonID, '(\\d+)$', 1) AS INT)) AS acc
+  FROM read_csv('{dir_cb}/taxon.txt', delim = '\t', quote = '\"', all_varchar = true, ignore_errors = true)"))
+tbl_cache("worms_sp", sql = glue("
+  WITH d AS (SELECT CAST(regexp_extract(taxonID, '(\\d+)$', 1) AS INT) AS id, CAST(regexp_extract(locationID, '(\\d+)$', 1) AS INT) AS mrgid,
+                    locality, occurrenceStatus AS status, establishmentMeans AS establishment
+             FROM read_csv('{dir_cb}/distribution.txt', delim = '\t', quote = '\"', all_varchar = true, ignore_errors = true))
+  SELECT t.aphia, d.mrgid, any_value(d.locality) AS locality, any_value(d.status) AS status, any_value(d.establishment) AS establishment
+  FROM d JOIN worms_acc tx ON tx.id = d.id JOIN taxa t ON t.aphia = tx.acc
+  WHERE d.mrgid IS NOT NULL GROUP BY 1, 2"))
+# FishBase and SeaLifeBase FAO-area lists with their status (v25.04, the rfishbase parquet snapshot); SpecCode -> AphiaID
+# through the accepted-name row of `synonyms`, folded onto the accepted AphiaID like the WoRMS records
+fb_url <- "https://huggingface.co/datasets/cboettig/fishbase/resolve/main/data"
+for (d in c("fb", "slb")) for (t in c("faoareas", "synonyms")) {
+  f <- glue("{dir_fb}/{d}_{t}.parquet")
+  if (!file_exists(f) && !no_fetch) curl::curl_download(glue("{fb_url}/{d}/v25.04/parquet/{t}.parquet"), f, quiet = TRUE)
+}
+tbl_cache("fb_fao", sql = glue("
+  WITH s AS (SELECT 'fb' AS src, SpecCode, TRY_CAST(AphiaPK AS INT) AS aphia0 FROM '{dir_fb}/fb_synonyms.parquet' WHERE Status = 'accepted name'
+             UNION ALL SELECT 'slb', SpecCode, TRY_CAST(AphiaPK AS INT) FROM '{dir_fb}/slb_synonyms.parquet' WHERE Status = 'accepted name'),
+  f AS (SELECT 'fb' AS src, SpecCode, AreaCode AS fao, lower(Status) AS status FROM '{dir_fb}/fb_faoareas.parquet'
+        UNION ALL SELECT 'slb', SpecCode, AreaCode, lower(Status) FROM '{dir_fb}/slb_faoareas.parquet')
+  SELECT t.aphia, f.fao, any_value(f.src) AS src, bool_or(coalesce(f.status, 'native') IN ('native', 'endemic')) AS native,
+         string_agg(DISTINCT coalesce(f.status, 'unstated'), ',') AS status
+  FROM f JOIN s USING (src, SpecCode) JOIN worms_acc tx ON tx.id = s.aphia0 JOIN taxa t ON t.aphia = tx.acc
+  WHERE f.fao IN (SELECT DISTINCT fao FROM grid05) GROUP BY 1, 2"))
+```
+
+```{r}
+#| label: places
+#| message: false
+#| warning: false
+
+# every Marine Regions place a WoRMS record of these taxa names: its gazetteer record (place type) and its geometry
+# on the 0.5-degree grid. a nation is given the waters of its own EEZ(s) (Marine Regions EEZ v12, the gazetteer's
+# internal copy), since its own polygon is land.
+mrgids <- dbGetQuery(con, "SELECT mrgid, count(*) AS n_sp FROM worms_sp GROUP BY 1 ORDER BY 2 DESC")
+if (no_fetch) {
+  mr_have <- as.integer(path_ext_remove(path_file(dir_ls(glue("{dir_mr}/rec"), glob = "*.json"))))
+  mr_rec  <- re_mr_records(intersect(mrgids$mrgid, mr_have), dir_mr, progress = FALSE)
+} else {
+  mr_rec  <- re_mr_records(mrgids$mrgid, dir_mr)
+  invisible(re_mr_geoms_fetch(mrgids$mrgid, dir_mr))
+}
+dbWriteTable(con, "mr_rec", mr_rec, overwrite = TRUE)
+tbl_cache("mrgid_idx", fun = \() {
+  r05 <- re_rast05()
+  f   <- glue("{dir_mr}/geom/{mrgids$mrgid}.json"); ok <- file_exists(f)
+  g   <- map2_dfr(mrgids$mrgid[ok], f[ok], \(id, p) { i <- re_wkt_idx05(re_mr_wkt(p), r05); tibble(mrgid = rep(id, length(i)), idx = i, via = rep("place", length(i))) })
+  # nations -> their EEZ
+  if (file_exists(f_eez)) {
+    ez <- dbGetQuery(con, glue("INSTALL spatial; LOAD spatial; SELECT mrgid, mrgid_ter1, mrgid_sov1, ST_AsText(ST_SimplifyPreserveTopology(geometry, 0.05)) AS wkt FROM '{f_eez}'"))
+    ez$cells <- map(ez$wkt, \(w) re_wkt_idx05(w, r05))
+    nat <- mr_rec |> filter(place_type %in% c("Nation", "Country", "Dependent State", "Dependency", "Overseas Territory", "Territory"))
+    gn  <- map_dfr(nat$mrgid, \(id) {
+      i <- unique(unlist(ez$cells[ez$mrgid_ter1 %in% id])); if (!length(i)) i <- unique(unlist(ez$cells[ez$mrgid_sov1 %in% id]))
+      tibble(mrgid = rep(id, length(i)), idx = as.integer(i), via = rep("eez", length(i))) })
+    g <- bind_rows(g, gn)
+  }
+  # a place without a geometry keeps the cell of its gazetteer point (a gulf, a strait, a town on the coast)
+  pt <- mr_rec |> filter(!mrgid %in% g$mrgid, !place_type %in% c("World", "Continent")) |>
+    transmute(mrgid, idx = re_pt_idx05(lon, lat), via = "point") |> filter(!is.na(idx))
+  bind_rows(g, pt) |> filter(idx %in% grid05$idx) |> distinct(mrgid, idx, .keep_all = TRUE)
+})
+```
+
+```{r}
+#| label: fig-pieces
+#| fig-cap: "The 79 pieces: FAO major fishing areas (colour) cut by the Costello et al. (2017) realms (white lines). US waters of the atlas study area are outlined in black."
+#| fig-width: 10
+#| fig-height: 4.6
+
+land <- ne_countries(scale = "medium", returnclass = "sf")
+edge <- \(v) { m <- matrix(NA_integer_, 360, 720); m[cbind((grid05$idx - 1L) %/% 720L + 1L, (grid05$idx - 1L) %% 720L + 1L)] <- v
+  e <- cbind(m[, -1] != m[, -720], FALSE) | rbind(m[-1, ] != m[-360, ], FALSE); e[is.na(e)] <- FALSE
+  grid05[e[cbind((grid05$idx - 1L) %/% 720L + 1L, (grid05$idx - 1L) %% 720L + 1L)], c("lon", "lat")] }
+ggplot() +
+  geom_tile(data = grid05, aes(lon, lat, fill = factor(fao))) +
+  geom_tile(data = edge(grid05$realm), aes(lon, lat), fill = "white", width = 0.5, height = 0.5) +
+  geom_tile(data = edge(as.integer(grid05$in_usa)), aes(lon, lat), fill = "black", width = 0.5, height = 0.5) +
+  geom_sf(data = land, fill = "grey85", colour = NA) +
+  geom_text(data = grid05 |> group_by(fao) |> summarise(lon = median(lon), lat = median(lat)), aes(lon, lat, label = fao), size = 3.2, fontface = "bold") +
+  scale_fill_manual(values = setNames(hcl.colors(n_distinct(grid05$fao), "Set 3"), sort(unique(grid05$fao))), guide = "none") +
+  coord_sf(expand = FALSE) + labs(x = NULL, y = NULL) + theme_minimal(base_size = 10)
+```
+
+```{r}
+#| label: evidence
+
+# every source brought to the same unit, the piece (FAO major area x Costello realm), per taxon
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE place_piece AS
+  WITH c AS (SELECT m.mrgid, g.piece, count(*) AS n FROM mrgid_idx m JOIN grid05 g USING (idx) GROUP BY 1, 2)
+  SELECT mrgid, piece, n, n / sum(n) OVER (PARTITION BY mrgid) AS share, sum(n) OVER (PARTITION BY mrgid) AS n_place FROM c"))
+status_sql <- paste0("'", status_no, "'", collapse = ", ")
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE ev AS
+  SELECT o.aphia, g.piece, 'occ' AS src, count(*)::DOUBLE AS w, FALSE AS weak FROM occ05 o JOIN grid05 g USING (idx) GROUP BY 1, 2
+  UNION ALL
+  SELECT f.aphia, p.piece, 'am', 1, FALSE FROM fao_sp f JOIN piece p USING (fao)
+  UNION ALL
+  SELECT f.aphia, p.piece, 'fb', 1, NOT f.native FROM fb_fao f JOIN piece p USING (fao)
+  UNION ALL
+  SELECT w.aphia, pp.piece, 'worms', count(*), bool_and(coalesce(w.establishment, '') ILIKE '%alien%')
+  FROM worms_sp w JOIN place_piece pp USING (mrgid)
+  WHERE w.status NOT IN ({status_sql}) AND pp.share >= {min_place}
+  GROUP BY 1, 2
+  UNION ALL
+  SELECT u.aphia, g.piece, 'us_poly', count(*), FALSE FROM us_poly05 u JOIN grid05 g USING (idx) GROUP BY 1, 2"))
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE truth_piece AS
+  WITH a AS (SELECT t.aphia, g.piece, sum(t.n05 / 100.0 * g.area_km2) AS km2 FROM truth05 t JOIN grid05 g USING (idx) GROUP BY 1, 2)
+  SELECT a.aphia, a.piece, a.km2, a.km2 / sum(a.km2) OVER (PARTITION BY a.aphia) AS share_range, a.km2 / p.area_km2 AS share_piece,
+         (a.km2 / sum(a.km2) OVER (PARTITION BY a.aphia) >= {min_range} OR a.km2 / p.area_km2 >= {min_piece}) AS in_range
+  FROM a JOIN piece p USING (piece)"))
+# one row per taxon x piece with a flag per source, and the share of the taxon's record cells the piece holds
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE tp0 AS
+  WITH e AS (SELECT aphia, piece,
+               bool_or(src = 'occ') AS occ, coalesce(sum(w) FILTER (WHERE src = 'occ'), 0) AS occ_n,
+               bool_or(src = 'am') AS am, bool_or(src = 'fb' AND NOT weak) AS fb,
+               bool_or(src = 'worms') AS worms, bool_or(src = 'us_poly') AS us_poly
+             FROM ev GROUP BY 1, 2),
+  k AS (SELECT t.aphia, p.piece FROM taxa t CROSS JOIN piece p)
+  SELECT k.aphia, k.piece, coalesce(e.occ, FALSE) AS occ, coalesce(e.occ_n, 0) AS occ_n,
+         coalesce(coalesce(e.occ_n, 0) / nullif(sum(coalesce(e.occ_n, 0)) OVER (PARTITION BY k.aphia), 0), 0) AS occ_sh,
+         coalesce(e.am, FALSE) AS am, coalesce(e.fb, FALSE) AS fb, coalesce(e.worms, FALSE) AS worms,
+         coalesce(e.us_poly, FALSE) AS us_poly, coalesce(tr.in_range, FALSE) AS truth, coalesce(tr.km2, 0) AS truth_km2
+  FROM k LEFT JOIN e USING (aphia, piece) LEFT JOIN truth_piece tr USING (aphia, piece)")
+# which sources a taxon has at all
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE tsrc AS
+  SELECT aphia, bool_or(occ) AS has_occ, bool_or(am) AS has_am_list, bool_or(fb) AS has_fb_list, bool_or(worms) AS has_worms,
+         bool_or(truth) AS has_truth, sum(occ::INT) AS n_occ, sum((am OR fb)::INT) AS n_fao, sum(worms::INT) AS n_worms, sum(truth::INT) AS n_truth
+  FROM tp0 GROUP BY 1")
+# the derived flags the proposed rule is written in:
+#   listed     the list that speaks for the taxon names the piece: its FAO-area list (AquaMaps, FishBase / SeaLifeBase)
+#              or, for a taxon with no FAO list, its WoRMS places
+#   occ_strong the piece holds at least min_share of the taxon's record cells
+#   occ_ok     a supported record piece: a record that the list names, or a strong one (a taxon none of whose record
+#              pieces qualifies keeps them all)
+#   adj_ok     the piece touches a supported record piece
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE tp AS
+  WITH a AS (SELECT t.*, CASE WHEN s.has_am_list OR s.has_fb_list THEN (t.am OR t.fb) ELSE t.worms END AS listed,
+                    (t.occ AND t.occ_sh >= {min_share}) AS occ_strong
+             FROM tp0 t JOIN tsrc s USING (aphia)),
+  b AS (SELECT a.*, (a.occ AND (a.listed OR a.occ_strong)) AS ok0 FROM a)
+  SELECT b.* EXCLUDE (ok0), (b.ok0 OR (b.occ AND NOT bool_or(b.ok0) OVER (PARTITION BY b.aphia))) AS occ_ok, FALSE AS adj_ok FROM b"))
+# piece adjacency: 8-neighbour 0.5-degree cells, wrapped at the antimeridian, at least 5 cell contacts
+adj <- map_dfr(list(c(-1, -1), c(-1, 0), c(-1, 1), c(0, -1), c(0, 1), c(1, -1), c(1, 0), c(1, 1)), \(d) {
+  r <- (grid05$idx - 1L) %/% 720L + d[1]; c <- ((grid05$idx - 1L) %% 720L + d[2]) %% 720L
+  tibble(a = grid05$piece, idx2 = ifelse(r >= 0 & r < 360, r * 720L + c + 1L, NA_integer_)) }) |>
+  inner_join(grid05 |> select(idx2 = idx, b = piece), by = "idx2") |> filter(a != b) |> count(a, b) |> filter(n >= 5)
+dbWriteTable(con, "piece_adj", adj, overwrite = TRUE)
+dbExecute(con, "
+  UPDATE tp SET adj_ok = TRUE FROM (SELECT DISTINCT t.aphia, j.b AS piece FROM tp t JOIN piece_adj j ON j.a = t.piece WHERE t.occ_ok) x
+  WHERE tp.aphia = x.aphia AND tp.piece = x.piece")
+```
+
+### How much each source covers
+
+```{r}
+#| label: coverage
+
+cov <- dbGetQuery(con, "
+  SELECT t.sp_cat AS component, count(*) AS taxa, avg(t.has_iucn::INT) AS iucn_range, avg(t.has_us_poly::INT) AS us_polygon,
+         avg(coalesce(s.has_occ, FALSE)::INT) AS records, avg(coalesce(s.has_am_list, FALSE)::INT) AS aquamaps_fao,
+         avg(coalesce(s.has_fb_list, FALSE)::INT) AS fishbase_fao, avg(coalesce(s.has_worms, FALSE)::INT) AS worms_place,
+         avg(coalesce(s.has_am_list OR s.has_fb_list OR s.has_worms, FALSE)::INT) AS any_list
+  FROM taxa t LEFT JOIN tsrc s USING (aphia) WHERE t.tier LIKE 'og%' GROUP BY 1
+  UNION ALL
+  SELECT 'all', count(*), avg(t.has_iucn::INT), avg(t.has_us_poly::INT), avg(coalesce(s.has_occ, FALSE)::INT), avg(coalesce(s.has_am_list, FALSE)::INT),
+         avg(coalesce(s.has_fb_list, FALSE)::INT), avg(coalesce(s.has_worms, FALSE)::INT), avg(coalesce(s.has_am_list OR s.has_fb_list OR s.has_worms, FALSE)::INT)
+  FROM taxa t LEFT JOIN tsrc s USING (aphia) WHERE t.tier LIKE 'og%' ORDER BY 2 DESC")
+cov_og <- dbGetQuery(con, "SELECT t.aphia, coalesce(s.has_am_list OR s.has_fb_list, FALSE) AS has_f, coalesce(s.has_worms, FALSE) AS has_w FROM taxa t LEFT JOIN tsrc s USING (aphia) WHERE t.tier LIKE 'og%'")
+cov |> mutate(across(iucn_range:any_list, \(x) percent(x, 1))) |>
+  kable(format.args = list(big.mark = ","), align = "lrrrrrrrr",
+        caption = "Share of the gap-fill species (the two `og` tiers of the proposal) with each kind of evidence. A list counts when it places the species in at least one piece.")
+# the places behind the WoRMS records
+pl <- dbGetQuery(con, glue("
+  SELECT coalesce(r.place_type, '(record not fetched)') AS place_type, count(DISTINCT w.mrgid) AS places, count(*) AS records,
+         count(DISTINCT w.mrgid) FILTER (WHERE g.mrgid IS NOT NULL) AS places_on_grid, sum((g.mrgid IS NOT NULL)::INT) AS records_on_grid,
+         median(g.n) AS median_cells
+  FROM worms_sp w LEFT JOIN mr_rec r USING (mrgid) LEFT JOIN (SELECT mrgid, count(*) AS n FROM mrgid_idx GROUP BY 1) g USING (mrgid)
+  WHERE w.status NOT IN ({status_sql}) GROUP BY 1 ORDER BY 3 DESC"))
+pl_tot <- pl |> summarise(across(c(places, records, places_on_grid, records_on_grid), sum))
+bind_rows(head(pl, 14), pl |> slice(-(1:14)) |> summarise(place_type = "other types", across(c(places, records, places_on_grid, records_on_grid), sum))) |>
+  mutate(on_grid = percent(records_on_grid / records, 1)) |> select(place_type, places, records, on_grid, median_cells) |>
+  kable(format.args = list(big.mark = ","), caption = "The Marine Regions places named by WoRMS distribution records of these taxa, by place type: records that reach the 0.5 degree grid (a polygon, the EEZ of a nation, or the gazetteer point) and the median size of a place in 0.5 degree cells.")
+fb_am <- dbGetQuery(con, "
+  WITH a AS (SELECT aphia, fao FROM fao_sp), b AS (SELECT aphia, fao FROM fb_fao WHERE native)
+  SELECT count(*) FILTER (WHERE a.aphia IS NOT NULL AND b.aphia IS NOT NULL) AS both_lists, count(*) FILTER (WHERE b.aphia IS NULL) AS aquamaps_only,
+         count(*) FILTER (WHERE a.aphia IS NULL) AS fishbase_only
+  FROM a FULL JOIN b USING (aphia, fao)
+  WHERE coalesce(a.aphia, b.aphia) IN (SELECT aphia FROM fao_sp) AND coalesce(a.aphia, b.aphia) IN (SELECT aphia FROM fb_fao)")
+```
+
+`r percent(pl_tot$records_on_grid / pl_tot$records, 1)` of the `r format(pl_tot$records, big.mark = ",")` usable WoRMS
+records reach the grid, through `r format(pl_tot$places_on_grid, big.mark = ",")` of `r format(pl_tot$places, big.mark = ",")`
+places. For taxa that have both an AquaMaps and a FishBase / SeaLifeBase list, `r percent(fb_am$both_lists / sum(fb_am), 1)` of
+the taxon x FAO-area pairs are in both, `r percent(fb_am$aquamaps_only / sum(fb_am), 1)` only in AquaMaps and
+`r percent(fb_am$fishbase_only / sum(fb_am), 1)` only in FishBase / SeaLifeBase: the two are one source with different
+vintages, and are treated as one list, the FAO list, below. FishBase / SeaLifeBase reaches species AquaMaps 1.0 never modelled.
+
+## Each source against the IUCN range
+
+```{r}
+#| label: rules
+
+# candidate rules: which pieces a taxon is admitted to, written over the source flags of tp
+# (R = a record in the piece; F = an FAO-area list names it, AquaMaps or FishBase / SeaLifeBase native; W = a WoRMS documented place falls in it)
+RULES <- c(
+  records             = "occ",
+  records_strong      = "occ_strong",
+  records_and_list    = "(occ AND (am OR fb OR worms))",
+  background          = "occ_ok",
+  two_of_three        = "((occ::INT + (am OR fb)::INT + worms::INT) >= 2)",
+  records_or_both     = "(occ OR ((am OR fb) AND worms))",
+  background_adj_list = "(occ_ok OR (adj_ok AND listed))",
+  mask                = "(occ_ok OR (adj_ok AND (listed OR occ)))",
+  mask_any_list       = "(occ_ok OR (adj_ok AND (am OR fb OR worms OR occ)))",
+  fao_list            = "(am OR fb)",
+  worms               = "worms",
+  lists_both          = "((am OR fb) AND worms)",
+  lists_either        = "((am OR fb) OR worms)",
+  union_all           = "(occ OR am OR fb OR worms)")
+rule_sql <- paste(imap_chr(RULES, \(e, n) glue("SELECT aphia, piece, '{n}' AS rule, {e} AS adm, truth, truth_km2 FROM tp")), collapse = "\nUNION ALL\n")
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE rule_taxon AS
+  SELECT r.aphia, r.rule,
+         sum(r.adm::INT) AS n_adm, sum(r.truth::INT) AS n_truth,
+         sum((r.adm AND r.truth)::INT) AS tp, sum((r.adm AND NOT r.truth)::INT) AS fp, sum((r.truth AND NOT r.adm)::INT) AS fn,
+         sum(CASE WHEN r.adm THEN r.truth_km2 ELSE 0 END) / nullif(sum(r.truth_km2), 0) AS recall_km2,
+         sum(CASE WHEN r.adm THEN p.area_km2 ELSE 0 END) AS adm_km2, sum(r.truth_km2) AS range_km2,
+         sum((r.truth AND p.in_usa)::INT) AS n_truth_us, sum((r.truth AND p.in_usa AND NOT r.adm)::INT) AS fn_us,
+         sum((r.adm AND p.in_usa AND NOT r.truth)::INT) AS fp_us
+  FROM ({rule_sql}) r JOIN piece p USING (piece) GROUP BY 1, 2"))
+# the WoRMS places as polygons (cells), not coarsened to pieces: the polygon-scale mask
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE worms_cell AS
+  WITH w AS (SELECT DISTINCT ws.aphia, m.idx FROM worms_sp ws JOIN mrgid_idx m USING (mrgid) JOIN taxa t USING (aphia)
+             WHERE t.has_iucn AND ws.status NOT IN ({status_sql})),
+  a AS (SELECT w.aphia, sum(g.area_km2) AS adm_km2, sum(g.area_km2 * least(1, coalesce(t.n05, 0) / 100.0)) AS hit_km2
+        FROM w JOIN grid05 g USING (idx) LEFT JOIN truth05 t ON t.aphia = w.aphia AND t.idx = w.idx GROUP BY 1),
+  r AS (SELECT t.aphia, sum(g.area_km2 * least(1, t.n05 / 100.0)) AS range_km2 FROM truth05 t JOIN grid05 g USING (idx) GROUP BY 1)
+  SELECT a.aphia, 'worms_polygon' AS rule, a.hit_km2 / r.range_km2 AS recall_km2, a.adm_km2, r.range_km2 FROM a JOIN r USING (aphia)"))
+src <- dbGetQuery(con, "
+  SELECT r.aphia, r.rule, r.recall_km2, r.adm_km2, r.range_km2, t.sp_cat FROM rule_taxon r JOIN tsrc s USING (aphia) JOIN taxa t USING (aphia)
+  WHERE s.has_truth AND ((r.rule = 'records' AND s.has_occ) OR (r.rule = 'fao_list' AND (s.has_am_list OR s.has_fb_list)) OR (r.rule = 'worms' AND s.has_worms))
+  UNION ALL
+  SELECT w.aphia, w.rule, w.recall_km2, w.adm_km2, w.range_km2, t.sp_cat FROM worms_cell w JOIN taxa t USING (aphia)") |>
+  mutate(source = recode(rule, records = "records (pieces)", fao_list = "FAO list (pieces)", worms = "WoRMS (pieces)", worms_polygon = "WoRMS (polygons)"),
+         source = factor(source, c("records (pieces)", "FAO list (pieces)", "WoRMS (pieces)", "WoRMS (polygons)")),
+         excess = adm_km2 / range_km2)
+cats <- c("fish", "invertebrate", "coral", "mammal", "primary_producer", "turtle")
+src_tbl <- src |> group_by(component = factor(sp_cat, cats), source) |>
+  summarise(taxa = n(), range_kept_median = median(recall_km2), range_kept_mean = mean(recall_km2), kept_95 = mean(recall_km2 >= 0.95),
+            kept_under_half = mean(recall_km2 < 0.5), area_x_range = median(excess), .groups = "drop")
+src_tbl |> mutate(across(c(range_kept_median, range_kept_mean, kept_95, kept_under_half), \(x) percent(x, 1)), area_x_range = round(area_x_range, 1)) |>
+  kable(format.args = list(big.mark = ","), align = "llrrrrrr",
+        caption = "Each source alone against the IUCN range: share of the range area it admits (median, mean), share of taxa keeping at least 95 % and under half of their range, and the admitted area as a multiple of the range area (median).")
+```
+
+```{r}
+#| label: fig-sources
+#| fig-cap: "Range kept (left) and admitted area as a multiple of the range (right, log scale) for each source alone, by component. Boxes are quartiles over taxa that have an IUCN range and the source."
+#| fig-width: 10
+#| fig-height: 5.2
+
+src_p <- src |> filter(sp_cat %in% cats[1:5]) |> mutate(sp_cat = factor(sp_cat, cats))
+p1 <- ggplot(src_p, aes(source, recall_km2, fill = source)) + geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.2, linewidth = 0.3) +
+  facet_wrap(~sp_cat, nrow = 1) + scale_y_continuous(labels = percent) + labs(x = NULL, y = "range area admitted") +
+  theme_minimal(base_size = 10) + theme(axis.text.x = element_blank(), legend.position = "bottom", legend.title = element_blank())
+p2 <- ggplot(src_p, aes(source, pmax(excess, 0.01), fill = source)) + geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.2, linewidth = 0.3) +
+  facet_wrap(~sp_cat, nrow = 1) + scale_y_log10(labels = label_number(accuracy = 0.1)) + labs(x = NULL, y = "admitted area / range area") +
+  theme_minimal(base_size = 10) + theme(axis.text.x = element_blank(), legend.position = "none")
+p1 / p2 + plot_layout(guides = "collect") & theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: src-numbers
+
+sn <- \(s, col, comp = NULL) { x <- src |> filter(source == s); if (!is.null(comp)) x <- filter(x, sp_cat == comp); x[[col]] }
+wp_med <- median(sn("WoRMS (polygons)", "recall_km2")); wpc_med <- median(sn("WoRMS (pieces)", "recall_km2"))
+fao_med <- median(sn("FAO list (pieces)", "recall_km2")); fao_x <- median(sn("FAO list (pieces)", "excess"))
+rec_med <- median(sn("records (pieces)", "recall_km2")); rec_x <- median(sn("records (pieces)", "excess"))
+```
+
+Read alone, the three behave differently:
+
+- **WoRMS as polygons is not a mask.** The documented places hold a median `r percent(wp_med, 1)` of a taxon's IUCN range
+  (`r percent(wpc_med, 1)` when each place is widened to the pieces it sits in). The records say where a checklist was
+  compiled, as the 2026-12-01 check found on the AquaMaps surfaces.
+- **The FAO list rarely misses and rarely narrows.** It admits a median `r percent(fao_med, 1)` of the range, in an area
+  `r round(fao_x, 0)` times the range.
+- **Records sit in between**: a median `r percent(rec_med, 1)` of the range in `r round(rec_x, 0)` times its area.
+
+## When the sources disagree
+
+### Which sources name a piece
+
+Every taxon x piece is named by some combination of records, an FAO list and a WoRMS place. The table gives, for taxa that
+have an IUCN range and all three kinds of source, how often a piece named by each combination is in range.
+
+```{r}
+#| label: agreement
+
+NAMED <- c("none", "WoRMS place only", "FAO list only", "FAO list + WoRMS", "records only", "records + WoRMS", "records + FAO list", "all three")
+agr <- dbGetQuery(con, "
+  SELECT t.sp_cat, tp.occ AS r, (tp.am OR tp.fb) AS f, tp.worms AS w, count(*) AS n, sum(tp.truth::INT) AS n_truth, sum(tp.truth_km2) AS km2
+  FROM tp JOIN tsrc s USING (aphia) JOIN taxa t USING (aphia)
+  WHERE s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list) AND s.has_worms GROUP BY ALL") |>
+  mutate(named_by = factor(NAMED[1 + w + 2 * f + 4 * r], NAMED))
+agr_all <- agr |> group_by(named_by) |> summarise(sp_cat = "all", n = sum(n), n_truth = sum(n_truth), km2 = sum(km2))
+agr2 <- bind_rows(agr |> select(named_by, sp_cat, n, n_truth, km2), agr_all) |> group_by(sp_cat) |>
+  mutate(p_in_range = n_truth / n, share_of_range = km2 / sum(km2)) |> ungroup()
+write_csv(agr2 |> arrange(sp_cat, named_by), glue("{dir_out}/range_evidence_agreement.csv"))
+n_agr <- dbGetQuery(con, "SELECT count(*) AS n FROM tsrc s WHERE s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list) AND s.has_worms")$n
+agr2 |> filter(sp_cat %in% c("all", cats[1:4])) |> mutate(v = glue("{percent(p_in_range, 1)} ({comma(n)})")) |>
+  select(named_by, sp_cat, v) |> pivot_wider(names_from = sp_cat, values_from = v) |> arrange(named_by) |> select(named_by, all, any_of(cats)) |>
+  kable(align = "lrrrrr", caption = glue("Share of pieces in the IUCN range, by which sources name the piece (number of taxon x piece pairs in brackets). {comma(n_agr)} taxa with a range, records, an FAO list and a WoRMS place."))
+```
+
+```{r}
+#| label: fig-agreement
+#| fig-cap: "Left: probability that a piece is in the IUCN range, by which sources name it and by component. Right: where the range area sits, by the same combinations (each component sums to 100 %)."
+#| fig-width: 10
+#| fig-height: 4.2
+
+agp <- agr2 |> filter(sp_cat %in% cats[1:5]) |> mutate(sp_cat = factor(sp_cat, cats))
+pa <- ggplot(agp, aes(sp_cat, named_by, fill = p_in_range)) + geom_tile(colour = "white") +
+  geom_text(aes(label = percent(p_in_range, 1), colour = p_in_range > 0.55), size = 3) +
+  scale_fill_viridis_c(labels = percent, limits = c(0, 1), name = NULL) + scale_colour_manual(values = c("white", "black"), guide = "none") +
+  labs(x = NULL, y = "piece named by", title = "P(piece is in range)") + theme_minimal(base_size = 10) + theme(panel.grid = element_blank())
+pb <- ggplot(agp, aes(sp_cat, named_by, fill = share_of_range)) + geom_tile(colour = "white") +
+  geom_text(aes(label = percent(share_of_range, 0.1), colour = share_of_range > 0.4), size = 3) +
+  scale_fill_viridis_c(option = "mako", direction = -1, labels = percent, name = NULL) + scale_colour_manual(values = c("black", "white"), guide = "none") +
+  labs(x = NULL, y = NULL, title = "share of the range area") + theme_minimal(base_size = 10) + theme(panel.grid = element_blank(), axis.text.y = element_blank())
+pa + pb
+```
+
+```{r}
+#| label: agr-numbers
+
+ag <- \(k, col = "p_in_range", comp = "all") agr2[[col]][agr2$named_by == k & agr2$sp_cat == comp]
+rng_rf <- sum(agr2$share_of_range[agr2$sp_cat == "all" & agr2$named_by %in% c("records + FAO list", "all three")])
+rng_r  <- sum(agr2$share_of_range[agr2$sp_cat == "all" & agr2$named_by %in% c("records only", "records + WoRMS")])
+rng_l  <- sum(agr2$share_of_range[agr2$sp_cat == "all" & agr2$named_by %in% c("FAO list only", "FAO list + WoRMS", "WoRMS place only")])
+```
+
+- A piece only one source names is usually outside the range: records alone `r percent(ag("records only"), 1)`, an FAO list
+  alone `r percent(ag("FAO list only"), 1)`, a WoRMS place alone `r percent(ag("WoRMS place only"), 1)`.
+- A record that the FAO list backs is usually inside: `r percent(ag("records + FAO list"), 1)`, and
+  `r percent(ag("all three"), 1)` when WoRMS agrees too. Agreement between records and a list is the strongest signal
+  available without an expert range.
+- Two lists without a record are right `r percent(ag("FAO list + WoRMS"), 1)` of the time.
+- `r percent(rng_rf, 1)` of the range area is in pieces that records and the FAO list both name, `r percent(rng_r, 1)` in
+  pieces with records and no FAO list, and `r percent(rng_l, 1)` in pieces only lists name.
+
+So the overlap is the core, and neither pure rule is right: the intersection gives up the `r percent(rng_r + rng_l, 1)` of
+range that only one kind of source reaches, and the union admits pieces that are in range less than one time in five. The
+next two tables say which single-source pieces are worth keeping.
+
+### How strong a record has to be
+
+```{r}
+#| label: fig-record-strength
+#| fig-cap: "Probability that a piece holding records is in the IUCN range, by the share of the taxon's record cells the piece holds and by whether a list names the piece. Point area is the number of taxon x piece pairs. The dashed line is the 3.3 % threshold."
+#| fig-width: 8
+#| fig-height: 3.8
+
+SH <- c("< 0.5 %", "0.5 - 1 %", "1 - 2 %", "2 - 3.3 %", "3.3 - 5 %", "5 - 10 %", "10 % +")
+rs <- dbGetQuery(con, "
+  SELECT CASE WHEN tp.occ_sh < 0.005 THEN 1 WHEN tp.occ_sh < 0.01 THEN 2 WHEN tp.occ_sh < 0.02 THEN 3 WHEN tp.occ_sh < 0.033 THEN 4
+              WHEN tp.occ_sh < 0.05 THEN 5 WHEN tp.occ_sh < 0.10 THEN 6 ELSE 7 END AS k,
+         CASE WHEN (tp.am OR tp.fb) THEN 'the FAO list names the piece' WHEN tp.worms THEN 'only a WoRMS place names it' ELSE 'no list names it' END AS backing,
+         count(*) AS n, avg(tp.truth::INT) AS p
+  FROM tp JOIN tsrc s USING (aphia) WHERE tp.occ AND s.has_truth AND (s.has_am_list OR s.has_fb_list) GROUP BY ALL") |>
+  mutate(share = factor(SH[k], SH))
+ggplot(rs, aes(share, p, colour = backing, group = backing)) + geom_line() + geom_point(aes(size = n)) +
+  geom_vline(xintercept = 4.5, linetype = 2, colour = "grey40") + scale_y_continuous(labels = percent, limits = c(0, 1)) + scale_size_area(max_size = 6, guide = "none") +
+  labs(x = "share of the taxon's record cells in the piece", y = "P(piece is in range)", colour = NULL) + theme_minimal(base_size = 10) + theme(legend.position = "bottom")
+```
+
+```{r}
+#| label: record-strength
+
+rs |> transmute(share, backing, v = glue("{percent(p, 1)} ({comma(n)})")) |> pivot_wider(names_from = backing, values_from = v) |> arrange(share) |>
+  kable(align = "lrrr", caption = "Share of record pieces in the IUCN range, by the share of the taxon's record cells in the piece and the list backing (pairs in brackets). Taxa with a range, records and an FAO list.")
+rsv <- \(b, lo = TRUE) { x <- rs |> filter(backing == b, if (lo) k <= 4 else k >= 5); sum(x$p * x$n) / sum(x$n) }
+B <- c(f = "the FAO list names the piece", w = "only a WoRMS place names it", n = "no list names it")
+```
+
+- A record piece **the FAO list names** is in range `r percent(rsv(B["f"], TRUE), 1)` of the time even when it holds under
+  3.3 % of the taxon's records, and `r percent(rsv(B["f"], FALSE), 1)` above.
+- A record piece **no list names** is in range `r percent(rsv(B["n"], TRUE), 1)` of the time under 3.3 % and
+  `r percent(rsv(B["n"], FALSE), 1)` above: stray and misidentified records concentrate in the small shares. The curve
+  keeps rising, so there is no natural break; 3.3 % is the share AquaX requires of a province [@reygondeau2026], and the
+  sweep below shows the choice matters little. A cluster of records that no list names is either a misidentification, an
+  introduced population (the blue crab in the Mediterranean) or range the assessment lacks, and for a species with no list
+  it is all there is, so it stays in the background.
+- A WoRMS place lifts an unlisted record piece (`r percent(rsv(B["w"], FALSE), 1)` above 3.3 %) but does not rescue a small
+  one (`r percent(rsv(B["w"], TRUE), 1)`).
+
+### Pieces without a record
+
+```{r}
+#| label: no-record
+
+nr <- dbGetQuery(con, "
+  SELECT CASE WHEN (tp.am OR tp.fb) AND tp.worms THEN 'FAO list + WoRMS' WHEN (tp.am OR tp.fb) THEN 'FAO list' WHEN tp.worms THEN 'WoRMS place only' ELSE 'no list' END AS named_by,
+         tp.occ AS holds_records, tp.adj_ok AS touches, count(*) AS n, avg(tp.truth::INT) AS p, sum(tp.truth_km2) AS km2
+  FROM tp JOIN tsrc s USING (aphia)
+  WHERE NOT tp.occ_ok AND s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list) GROUP BY ALL") |>
+  mutate(kind = ifelse(holds_records, "weak record piece (unlisted, under 3.3 %)", paste0("no record: ", named_by)),
+         where = ifelse(touches, "touches a supported record piece", "away from every supported piece")) |>
+  group_by(kind, where) |> summarise(p = sum(p * n) / sum(n), km2 = sum(km2), n = sum(n), .groups = "drop")
+nr_tot <- dbGetQuery(con, "SELECT sum(tp.truth_km2) AS km2 FROM tp JOIN tsrc s USING (aphia) WHERE s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list)")$km2
+nr |> transmute(kind, where, pairs = n, in_range = percent(p, 0.1), share_of_all_range = percent(km2 / nr_tot, 0.1)) |> arrange(kind, desc(where)) |>
+  kable(format.args = list(big.mark = ","), align = "llrrr", caption = "Pieces outside the supported record pieces: how often each kind is in the IUCN range, and the share of all range area it holds, by whether it touches a supported record piece.")
+nrv <- \(k, w, col = "p") { x <- nr[nr$kind == k & nr$where == w, ]; if (nrow(x)) x[[col]] else NA_real_ }
+TOUCH <- "touches a supported record piece"; AWAY <- "away from every supported piece"
+```
+
+- **Contiguity is what makes a list-only piece believable.** An FAO-listed piece with no record is in range
+  `r percent(nrv("no record: FAO list", TOUCH), 1)` of the time when it touches a supported record piece and
+  `r percent(nrv("no record: FAO list", AWAY), 1)` when it does not. The touching ones hold
+  `r percent(sum(nr$km2[grepl("FAO list", nr$kind) & nr$where == TOUCH]) / nr_tot, 0.1)` of all range area: the unsampled
+  stretches of real ranges.
+- The same holds for weak record pieces: `r percent(nrv("weak record piece (unlisted, under 3.3 %)", TOUCH), 1)` in range
+  when they touch the supported pieces, `r percent(nrv("weak record piece (unlisted, under 3.3 %)", AWAY), 1)` away from them.
+- **A WoRMS place on its own adds almost nothing** (`r percent(nrv("no record: WoRMS place only", TOUCH), 1)` touching,
+  `r percent(nrv("no record: WoRMS place only", AWAY), 1)` away). Many entries are nations, which stand for every coast of
+  the country, and whole oceans. WoRMS earns its place as the list of the taxa that have no FAO list
+  (`r percent(mean(!cov_og$has_f & cov_og$has_w), 1)` of the gap-fill species), not as a way to add pieces.
+
+## Candidate rules
+
+```{r}
+#| label: rules-table
+
+RULE_LABEL <- c(
+  records = "any record (the OBIS default, at piece grain)", records_strong = "record pieces with at least 3.3 % of the taxon's cells",
+  records_and_list = "record and any list (intersection)", background = "BACKGROUND: record the list names, or at least 3.3 %",
+  two_of_three = "two of three sources", records_or_both = "record, or FAO list and WoRMS",
+  background_adj_list = "background + listed pieces touching it", mask = "MASK: background + listed or record pieces touching it",
+  mask_any_list = "mask, WoRMS places also counted as lists", fao_list = "FAO list alone", worms = "WoRMS alone",
+  lists_both = "FAO list and WoRMS (intersection)", lists_either = "FAO list or WoRMS", union_all = "union of all three")
+rt <- dbGetQuery(con, "
+  SELECT r.*, t.sp_cat FROM rule_taxon r JOIN tsrc s USING (aphia) JOIN taxa t USING (aphia)
+  WHERE s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list)")
+rule_sum <- \(d) d |> summarise(taxa = n(), range_kept = mean(recall_km2), kept_95 = mean(recall_km2 >= 0.95), pieces = mean(n_adm), false_pieces = mean(fp),
+                                missed_pieces = mean(fn), area_x_range = median(adm_km2 / range_km2), us_omission = sum(fn_us) / sum(n_truth_us), .groups = "drop")
+rules_all <- bind_rows(rt |> group_by(rule) |> rule_sum() |> mutate(component = "all"), rt |> group_by(rule, component = sp_cat) |> rule_sum()) |>
+  mutate(label = RULE_LABEL[rule]) |> relocate(component, rule, label)
+write_csv(rules_all |> arrange(component, false_pieces), glue("{dir_out}/range_evidence_rules.csv"))
+rules_all |> filter(component == "all") |> arrange(false_pieces) |>
+  transmute(rule = label, range_kept = percent(range_kept, 0.1), kept_95 = percent(kept_95, 1), pieces = round(pieces, 1), false_pieces = round(false_pieces, 1),
+            missed_pieces = round(missed_pieces, 1), area_x_range = round(area_x_range, 0), us_omission = percent(us_omission, 0.1)) |>
+  kable(align = "lrrrrrrr", caption = glue("Candidate rules over all components ({comma(n_distinct(rt$aphia))} taxa with a range, records and an FAO list), ordered by false pieces. range kept = mean share of the IUCN range area admitted; kept 95 = share of taxa keeping at least 95 %; false pieces = admitted pieces with no range; US omission = in-range pieces touching US waters that the rule drops."))
+rules_all |> filter(rule %in% c("records", "background", "mask", "union_all"), component %in% cats) |> arrange(factor(component, cats), false_pieces) |>
+  transmute(component, rule = label, taxa, range_kept = percent(range_kept, 0.1), kept_95 = percent(kept_95, 1), false_pieces = round(false_pieces, 1), us_omission = percent(us_omission, 0.1)) |>
+  kable(align = "llrrrrr", caption = "The OBIS default, the two proposed rules and the union, by component.")
+```
+
+```{r}
+#| label: fig-rules
+#| fig-cap: "The trade every rule makes, by component: false pieces admitted per taxon (x) against the share of in-range US pieces dropped (y). Lower left is better. The two proposed rules are in orange."
+#| fig-width: 10
+#| fig-height: 6
+
+rp <- rules_all |> filter(component %in% cats[1:4], !rule %in% c("worms", "lists_both")) |>
+  mutate(component = factor(component, cats), pick = rule %in% c("background", "mask"),
+         short = recode(rule, records = "any record", records_strong = "records >= 3.3 %", records_and_list = "record and list", background = "BACKGROUND", two_of_three = "2 of 3",
+                        records_or_both = "record or both lists", background_adj_list = "background + adjacent list", mask = "MASK", mask_any_list = "mask, any list",
+                        fao_list = "FAO list", lists_either = "either list", union_all = "union"))
+ggplot(rp, aes(false_pieces, us_omission, colour = pick)) + geom_point(size = 2) +
+  ggrepel::geom_text_repel(aes(label = short), size = 2.9, max.overlaps = 30, show.legend = FALSE) +
+  facet_wrap(~component, scales = "free_x") + scale_y_continuous(labels = percent) +
+  scale_colour_manual(values = c("grey35", "#d95f02"), guide = "none") +
+  labs(x = "false pieces admitted per taxon", y = "in-range US pieces dropped") + theme_minimal(base_size = 10)
+```
+
+```{r}
+#| label: share-sweep
+
+sweep <- map_dfr(c(0.01, 0.02, 0.033, 0.05, 0.10), \(th) dbGetQuery(con, glue("
+  WITH x AS (SELECT tp.aphia, tp.truth, tp.truth_km2, p.in_usa, (tp.occ AND (tp.listed OR tp.occ_sh >= {th})) AS adm
+             FROM tp JOIN piece p USING (piece) JOIN tsrc s USING (aphia) WHERE s.has_truth AND s.has_occ AND (s.has_am_list OR s.has_fb_list)),
+  y AS (SELECT aphia, coalesce(sum(CASE WHEN adm THEN truth_km2 END), 0) / sum(truth_km2) AS rk, sum((adm AND NOT truth)::INT) AS fp, sum(adm::INT) AS n_adm,
+               sum((truth AND in_usa)::INT) AS tu, sum((truth AND in_usa AND NOT adm)::INT) AS fu FROM x GROUP BY 1)
+  SELECT {th} AS threshold, avg(rk) AS range_kept, avg(n_adm) AS pieces, avg(fp) AS false_pieces, sum(fu) / sum(tu) AS us_omission FROM y")))
+sweep |> transmute(threshold = percent(threshold, 0.1), range_kept = percent(range_kept, 0.1), pieces = round(pieces, 1), false_pieces = round(false_pieces, 2), us_omission = percent(us_omission, 0.1)) |>
+  kable(align = "rrrrr", caption = "The background rule under other record-share thresholds for unlisted pieces.")
+ra <- \(r, col, comp = "all") rules_all[[col]][rules_all$rule == r & rules_all$component == comp]
+```
+
+Reading the frontier:
+
+- The **OBIS default** (any record) keeps `r percent(ra("records", "range_kept"), 0.1)` of the range with
+  `r round(ra("records", "false_pieces"), 1)` false pieces per taxon, and drops `r percent(ra("records", "us_omission"), 1)`
+  of the in-range pieces that touch US waters: places the IUCN range covers where OBIS and GBIF hold no record.
+- The **background rule** (a record the list names, or one holding at least 3.3 % of the taxon's records) removes
+  `r percent(1 - ra("background", "false_pieces") / ra("records", "false_pieces"), 1)` of the default's false pieces for
+  `r round(100 * (ra("records", "range_kept") - ra("background", "range_kept")), 1)` points of range kept. The threshold is not
+  delicate: between 2 % and 10 % the range kept moves by `r round(100 * (sweep$range_kept[2] - sweep$range_kept[5]), 1)` points.
+- The **union** keeps `r percent(ra("union_all", "range_kept"), 0.1)` and drops only `r percent(ra("union_all", "us_omission"), 0.1)`
+  of US pieces, but admits `r round(ra("union_all", "false_pieces"), 1)` false pieces per taxon, an area
+  `r round(ra("union_all", "area_x_range"), 0)` times the range.
+- The **mask rule** (the background, plus listed or record pieces that touch it) keeps
+  `r percent(ra("mask", "range_kept"), 0.1)`, drops `r percent(ra("mask", "us_omission"), 0.1)` of US pieces and admits
+  `r round(ra("mask", "false_pieces"), 1)` false pieces: nearly the union's reach in US waters for
+  `r percent(ra("mask", "false_pieces") / ra("union_all", "false_pieces"), 1)` of its false pieces.
+
+## The masks on real OBIS models
+
+```{r}
+#| label: obis
+#| message: false
+
+# species drawn in the examples section (their models are read whether or not they have an IUCN range)
+EX <- c(walrus = 137077, `Kemp's ridley` = 137208, `goliath grouper` = 159353, `American lobster` = 156134, `staghorn coral` = 206989,
+        `yellowfin tuna` = 127027, `eyed flounder` = 159275, `blue crab` = 107379)
+# the published OBIS (MPA Europe) models of the taxa that also have an IUCN range, on the 0.5-degree grid
+ob_urls <- dbGetQuery(con, glue("
+  WITH f AS (SELECT taxonid AS aphia, unnest(files) AS f FROM '{f_ob_list}')
+  SELECT t.aphia,
+    coalesce(max(f.file) FILTER (WHERE f.type = 'prediction' AND f.scenario = 'current' AND f.method = 'ensemble'),
+             max(f.file) FILTER (WHERE f.type = 'prediction' AND f.scenario = 'current' AND f.method = 'esm'),
+             max(f.file) FILTER (WHERE f.type = 'prediction' AND f.scenario = 'current')) AS url_pred,
+    max(f.file) FILTER (WHERE f.type = 'mask') AS url_mask, max(f.file) FILTER (WHERE f.type = 'thresholds') AS url_thr
+  FROM taxa t JOIN f USING (aphia) WHERE t.has_iucn OR t.aphia IN ({paste(EX, collapse = ', ')}) GROUP BY 1")) |> filter(!is.na(url_pred), !is.na(url_mask))
+if (!no_fetch) {
+  cl <- parallel::makeCluster(n_obis)
+  invisible(parallel::clusterMap(cl, re_obis05_fetch, ob_urls$aphia, ob_urls$url_pred, ob_urls$url_mask, ob_urls$url_thr, MoreArgs = list(dir_cache = dir_ob)))
+  parallel::stopCluster(cl)
+}
+tbl_cache("ob05", fun = \() {
+  ids <- ob_urls$aphia[file_exists(glue("{dir_ob}/pred/{ob_urls$aphia}.tif")) & file_exists(glue("{dir_ob}/mask/{ob_urls$aphia}.tif"))]
+  map_dfr(ids, \(id) {
+    p <- values(rast(glue("{dir_ob}/pred/{id}.tif"), lyrs = 1))[, 1]
+    m <- values(rast(glue("{dir_ob}/mask/{id}.tif"), lyrs = c(1, 3, 5)))
+    k <- which(!is.na(p) & p >= 1 & p <= 100)
+    tibble(aphia = id, idx = k, val = as.integer(p[k]), native_eco = m[k, 1] %in% 1, fit_region = m[k, 2] %in% 1, hull = m[k, 3] %in% 1)
+  }) |> filter(idx %in% grid05$idx)
+})
+tbl_cache("ob_thr", fun = \() {
+  f <- dir_ls(glue("{dir_ob}/thr"), glob = "*.parquet")
+  map_dfr(f, \(p) tryCatch({
+    x <- read_parquet(p); i <- if ("ensemble" %in% x$model) which(x$model == "ensemble")[1] else 1L
+    tibble(aphia = as.integer(path_ext_remove(path_file(p))), model = x$model[i], p10 = 100 * x$p10[i], max_sss = 100 * x$max_spec_sens[i])
+  }, error = \(e) NULL))
+})
+# per taxon and mask: the model footprint at its P10 threshold against the range
+MASKS <- c(none = "TRUE", obis_fit_region = "o.fit_region", obis_native_realms = "o.native_eco", obis_hull = "o.hull",
+           records = "coalesce(tp.occ, FALSE)", fao_list = "coalesce(tp.am OR tp.fb, FALSE)",
+           union_all = "coalesce(tp.occ OR tp.am OR tp.fb OR tp.worms, FALSE)",
+           background = "coalesce(tp.occ_ok, FALSE)",
+           mask = "coalesce(tp.occ_ok OR (tp.adj_ok AND (tp.listed OR tp.occ)), FALSE)",
+           range_pieces = "coalesce(tp.truth, FALSE)")
+mask_sql <- paste(imap_chr(MASKS, \(e, n) glue("
+  SELECT o.aphia, '{n}' AS mask, sum(g.area_km2) FILTER (WHERE {e}) AS fp_km2,
+         sum(g.area_km2 * least(1, coalesce(t.n05, 0) / 100.0)) FILTER (WHERE {e}) AS hit_km2
+  FROM ob05 o JOIN ob_thr th USING (aphia) JOIN grid05 g USING (idx)
+  LEFT JOIN truth05 t ON t.aphia = o.aphia AND t.idx = o.idx LEFT JOIN tp ON tp.aphia = o.aphia AND tp.piece = g.piece
+  WHERE o.val >= th.p10 GROUP BY 1")), collapse = "\nUNION ALL\n")
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE ob_mask AS
+  WITH m AS ({mask_sql}),
+  r AS (SELECT t.aphia, sum(g.area_km2 * least(1, t.n05 / 100.0)) AS range_km2 FROM truth05 t JOIN grid05 g USING (idx)
+        WHERE t.aphia IN (SELECT DISTINCT aphia FROM ob05) GROUP BY 1)
+  SELECT m.aphia, m.mask, coalesce(m.fp_km2, 0) AS foot_km2, coalesce(m.hit_km2, 0) AS hit_km2, r.range_km2,
+         coalesce(m.hit_km2, 0) / r.range_km2 AS range_kept,
+         1 - coalesce(m.hit_km2, 0) / nullif(m.fp_km2, 0) AS outside_share,
+         coalesce(m.hit_km2, 0) / (coalesce(m.fp_km2, 0) + r.range_km2 - coalesce(m.hit_km2, 0)) AS jaccard
+  FROM m JOIN r USING (aphia)"))
+ob <- dbGetQuery(con, "SELECT m.*, t.sp_cat FROM ob_mask m JOIN taxa t USING (aphia)")
+MASK_LABEL <- c(none = "no mask", obis_fit_region = "OBIS fit region (realms + depth)", obis_native_realms = "OBIS realms with a record", obis_hull = "OBIS convex hull",
+                records = "pieces with any record", fao_list = "FAO list alone", background = "proposed background", mask = "proposed mask",
+                union_all = "union of all three", range_pieces = "pieces of the IUCN range (ceiling)")
+ob_tbl <- ob |> group_by(mask) |> summarise(models = n(), range_kept = median(range_kept), outside_range = median(outside_share, na.rm = TRUE),
+                                            jaccard_mean = mean(jaccard), jaccard = median(jaccard), .groups = "drop") |> arrange(desc(jaccard))
+ob_tbl |> transmute(mask = MASK_LABEL[mask], models, range_kept = percent(range_kept, 0.1), outside_range = percent(outside_range, 0.1),
+                    jaccard = round(jaccard, 3), jaccard_mean = round(jaccard_mean, 3)) |>
+  kable(align = "lrrrrr", caption = "Published OBIS models whose taxon has an IUCN range, footprint at the model's own P10 threshold on the 0.5 degree grid: share of the range the footprint keeps, share of the footprint outside the range, and Jaccard, under each mask (medians over models).")
+```
+
+```{r}
+#| label: fig-obis
+#| fig-cap: "Share of each published OBIS model's P10 footprint that lies outside the IUCN range, under each mask, by component (components with at least 10 models)."
+#| fig-width: 10
+#| fig-height: 4.6
+
+ob_n <- ob |> filter(mask == "none") |> count(sp_cat) |> filter(n >= 10)
+ob |> filter(sp_cat %in% ob_n$sp_cat, mask %in% c("none", "obis_fit_region", "records", "background", "mask", "union_all", "range_pieces")) |>
+  mutate(mask = factor(MASK_LABEL[mask], unname(MASK_LABEL[c("none", "union_all", "records", "obis_fit_region", "mask", "background", "range_pieces")]))) |>
+  ggplot(aes(mask, outside_share, fill = mask)) + geom_boxplot(outlier.size = 0.2, outlier.alpha = 0.2, linewidth = 0.3) + facet_wrap(~sp_cat, nrow = 1) +
+  scale_y_continuous(labels = percent) + labs(x = NULL, y = "footprint outside the IUCN range") +
+  theme_minimal(base_size = 10) + theme(axis.text.x = element_blank(), legend.position = "bottom", legend.title = element_blank()) + guides(fill = guide_legend(nrow = 2))
+```
+
+```{r}
+#| label: obis-numbers
+
+om <- \(m, col) ob_tbl[[col]][ob_tbl$mask == m]
+```
+
+Unmasked, a median `r percent(om("none", "outside_range"), 1)` of a model's footprint lies outside the IUCN range. OBIS's
+own fit region brings that to `r percent(om("obis_fit_region", "outside_range"), 1)`; the proposed background to
+`r percent(om("background", "outside_range"), 1)` and the proposed mask to `r percent(om("mask", "outside_range"), 1)`,
+against `r percent(om("range_pieces", "outside_range"), 1)` for a mask made from the pieces of the range itself, which is
+the most any piece-grain mask can do. None of the masks costs range: the footprint keeps
+`r percent(om("none", "range_kept"), 0.1)` of the range unmasked and `r percent(om("mask", "range_kept"), 0.1)` under the
+proposed mask. That the P10 footprint holds under a third of the IUCN range at all is the threshold question of
+`obis_range_constraint.qmd`, not a mask effect, and the 0.5 degree read of the published COGs (each cell carries its highest
+overview pixel) overstates the footprint at range edges equally under every mask.
+
+## Critical habitat and the other US polygons
+
+```{r}
+#| label: us-poly
+
+usp <- dbGetQuery(con, "SELECT t.species, t.sp_cat, u.ds, u.n_cells, u.n_in_iucn, u.n_iucn FROM us_poly u JOIN taxa t USING (aphia)") |>
+  mutate(outside_iucn = n_cells - coalesce(n_in_iucn, 0L), has_iucn = !is.na(n_iucn))
+usp_sum <- usp |> group_by(dataset = ds) |> summarise(taxa = n(), no_iucn_range = sum(!has_iucn), cells = sum(n_cells),
+                                                      outside = sum(outside_iucn[has_iucn]) / sum(n_cells[has_iucn]), .groups = "drop")
+usp_sum |> mutate(outside = percent(outside, 0.1)) |>
+  kable(format.args = list(big.mark = ","), col.names = c("dataset", "taxa", "of which no IUCN range", "0.05 degree cells", "cells outside the IUCN range (taxa with one)"),
+        caption = "US polygon datasets against the IUCN range of the same taxon, at full resolution.")
+usp |> filter(has_iucn, outside_iucn > 0) |> mutate(share_outside = outside_iucn / n_cells) |> arrange(desc(outside_iucn)) |> head(15) |>
+  transmute(species, component = sp_cat, dataset = ds, cells = n_cells, outside_iucn, share_outside = percent(share_outside, 1)) |>
+  kable(format.args = list(big.mark = ","), caption = "The 15 taxon x dataset pairs with the most cells outside the IUCN range.")
+n_us_out <- usp |> filter(has_iucn) |> group_by(species) |> summarise(o = sum(outside_iucn) > 0) |> pull(o)
+```
+
+`r sum(n_us_out)` of the `r length(n_us_out)` taxa that have both a US polygon and an IUCN range have US polygon cells
+outside the range, and `r n_distinct(usp$species[!usp$has_iucn])` taxa with a US polygon have no IUCN range at all. The
+critical habitat of an ESA-listed species is a federal designation that the area is occupied by, or essential to, the
+species, so the expert tier below is
+the **union** of the IUCN range and every US polygon: critical habitat only ever expands a range. (The absence of critical
+habitat says nothing: it is a designated subset of the range.)
+
+## Proposed rule
+
+Include the overlap, and let a single source in only on strength (records) or contiguity (lists). One table per
+species x piece, with a **tier**:
+
+| tier | a piece is in it when | background | mask |
+|---|---|---|---|
+| `expert` | the IUCN range reaches it (the in-range test above), or any US polygon does | yes | yes |
+| `records` | it holds records, and the species' list names it or it holds at least 3.3 % of the species' record cells | yes | yes |
+| `adjacent` | it touches an `expert` or `records` piece, and the list names it or it holds a record | no | yes |
+| `stray_record` | it holds records, under 3.3 %, unlisted, away from every supported piece | no | no |
+| `list_only` | only a list names it, away from every supported piece (or only a WoRMS place, for a species with an FAO list) | no | no |
+
+- **The list** of a species is its FAO-area list (AquaMaps, FishBase or SeaLifeBase native range); WoRMS documented places
+  stand in for the species that have none.
+- **Background** = `expert` + `records`. A background piece must hold presences: a listed piece with no records would
+  hand the model background points inside the real range and teach it that those conditions are unsuitable
+  [@phillips2009]. Stray records leave the fit with their piece.
+- **Mask** = background + `adjacent`. The map is kept where the records are and across the gaps next to them that a list
+  or a lone record vouches for. It is the same rule inside and outside US waters, so a species' US share of its range is
+  not inflated by masking harder abroad than at home.
+- A species with no list has only the 3.3 % test; if none of its record pieces passes, it keeps them all.
+- Within a piece the pipeline's own depth band and its P10 patches within 100 km of a record still apply
+  [@principe2023]; the tier only decides which pieces they act in.
+
+```{r}
+#| label: tiers
+
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE sp_piece0 AS
+  SELECT tp.aphia, tp.piece, tp.occ, tp.occ_sh, tp.am, tp.fb, tp.worms, tp.us_poly, tp.truth, tp.listed, tp.occ_ok, (tp.truth OR tp.us_poly) AS expert
+  FROM tp WHERE tp.occ OR tp.am OR tp.fb OR tp.worms OR tp.truth OR tp.us_poly")
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE sp_piece AS
+  WITH adj AS (SELECT DISTINCT s.aphia, j.b AS piece FROM sp_piece0 s JOIN piece_adj j ON j.a = s.piece WHERE s.expert OR s.occ_ok)
+  SELECT s.aphia, s.piece,
+         CASE WHEN s.expert THEN 'expert' WHEN s.occ_ok THEN 'records' WHEN a.aphia IS NOT NULL AND (s.listed OR s.occ) THEN 'adjacent'
+              WHEN s.occ THEN 'stray_record' ELSE 'list_only' END AS tier,
+         s.occ AS r, round(s.occ_sh, 4) AS record_share, (s.am OR s.fb) AS f, s.worms AS w, s.us_poly, s.truth AS iucn
+  FROM sp_piece0 s LEFT JOIN adj a USING (aphia, piece)")
+sp_piece <- dbGetQuery(con, "
+  SELECT s.*, s.tier IN ('expert', 'records') AS background, s.tier IN ('expert', 'records', 'adjacent') AS mask
+  FROM sp_piece s JOIN taxa t USING (aphia) WHERE t.in_universe ORDER BY 1, 2")
+write_csv(sp_piece, glue("{dir_out}/range_evidence_species_piece.csv.gz"))
+write_csv(piece |> mutate(fao_name = FAO_NAMES[as.character(fao)], area_km2 = round(area_km2)) |> select(piece, fao, fao_name, realm, n_cells, area_km2, in_usa),
+          glue("{dir_out}/range_evidence_pieces.csv"))
+sp_sum <- dbGetQuery(con, "
+  SELECT t.aphia, t.species, t.sp_cat, t.tier AS universe_tier, t.has_iucn, t.has_us_poly,
+         count(*) FILTER (WHERE s.tier IN ('expert', 'records')) AS n_background, count(*) FILTER (WHERE s.tier IN ('expert', 'records', 'adjacent')) AS n_mask,
+         count(*) FILTER (WHERE s.tier = 'expert') AS n_expert, count(*) FILTER (WHERE s.tier = 'records') AS n_records, count(*) FILTER (WHERE s.tier = 'adjacent') AS n_adjacent,
+         count(*) FILTER (WHERE s.tier = 'stray_record') AS n_stray_record, count(*) FILTER (WHERE s.tier = 'list_only') AS n_list_only,
+         count(*) FILTER (WHERE s.r) AS n_record_pieces, coalesce(bool_or(s.f), FALSE) AS has_fao_list, coalesce(bool_or(s.w), FALSE) AS has_worms
+  FROM taxa t LEFT JOIN sp_piece s USING (aphia) WHERE t.in_universe GROUP BY ALL ORDER BY 1")
+write_csv(sp_sum, glue("{dir_out}/range_evidence_species.csv"))
+og <- sp_sum |> filter(str_detect(universe_tier, "^og"))
+og_sum <- \(d) d |> summarise(species = n(), fao_list = mean(has_fao_list), worms_only = mean(!has_fao_list & has_worms), no_list = mean(!has_fao_list & !has_worms),
+                              record_pieces = median(n_record_pieces), background_pieces = median(n_background), mask_pieces = median(n_mask),
+                              stray_dropped = mean(n_stray_record > 0), background_smaller = mean(n_background < n_record_pieces), no_background = sum(n_background == 0), .groups = "drop")
+bind_rows(og |> group_by(component = sp_cat) |> og_sum(), og |> og_sum() |> mutate(component = "all")) |>
+  mutate(across(c(fao_list, worms_only, no_list, stray_dropped, background_smaller), \(x) percent(x, 1))) |>
+  kable(format.args = list(big.mark = ","), align = "lrrrrrrrrrr",
+        caption = "The rule applied to the gap-fill species: which list speaks for them, median pieces with any record (the OBIS default), in the background and in the mask, the share of species with a stray-record piece left out of both, the share whose background is smaller than the default, and species left with no background.")
+```
+
+```{r}
+#| label: fig-tiers
+#| fig-cap: "Pieces per gap-fill species under the OBIS default (any record), the proposed background and the proposed mask."
+#| fig-width: 9
+#| fig-height: 3.4
+
+og |> select(aphia, sp_cat, `OBIS default: any record` = n_record_pieces, `proposed background` = n_background, `proposed mask` = n_mask) |>
+  pivot_longer(-c(aphia, sp_cat)) |> filter(sp_cat %in% cats[1:5]) |>
+  ggplot(aes(pmin(value, 30), fill = name)) + geom_histogram(binwidth = 1, position = "identity", alpha = 0.55) + facet_wrap(~factor(sp_cat, cats), scales = "free_y", nrow = 1) +
+  labs(x = "pieces per species (30 = 30 or more)", y = "species") + theme_minimal(base_size = 10) + theme(legend.position = "bottom", legend.title = element_blank())
+```
+
+```{r}
+#| label: piece-polygons
+#| message: false
+#| warning: false
+
+# the pieces as polygons (FAO major areas x realms, true intersection): what the pipeline masks its layers with.
+# FAO areas from the gazetteer's cached source (PLACES_FAO overrides); skipped with a note when it is not on this machine.
+f_fao  <- Sys.getenv("PLACES_FAO", unset = NA)
+if (is.na(f_fao)) f_fao <- dir_ls(path_expand("~/Github/oceanmetrics/places/cache/h3src"), regexp = "fao_major_areas-[0-9a-f]+\\.parquet$", fail = FALSE)[1]
+f_gpkg <- glue("{dir_re}/range_evidence_pieces.gpkg")
+if (!is.na(f_fao) && file_exists(f_fao) && (redo || !file_exists(f_gpkg))) {
+  dbExecute(con, "INSTALL spatial; LOAD spatial")
+  fa <- dbGetQuery(con, glue("SELECT source_id AS fao, ST_AsWKB(ST_SimplifyPreserveTopology(geometry, 0.01)) AS g FROM '{f_fao}'"))
+  fa <- st_sf(fao = as.integer(fa$fao), geometry = st_as_sfc(structure(fa$g, class = "WKB"), crs = 4326)) |> st_make_valid()
+  rl <- st_read(f_realms, quiet = TRUE) |> st_make_valid() |> select(realm = Realm)
+  pp <- st_intersection(fa, rl)
+  pp <- pp[st_dimension(pp) == 2, ] |> mutate(piece = sprintf("%02d-%02d", fao, realm)) |> select(piece, fao, realm)
+  st_write(pp, f_gpkg, delete_dsn = TRUE, quiet = TRUE)
+}
+if (file_exists(f_gpkg)) {
+  pp_id <- st_read(f_gpkg, quiet = TRUE, query = "SELECT piece FROM range_evidence_pieces")$piece
+  message(glue("{f_gpkg}: {length(pp_id)} piece polygons; grid pieces without a polygon: {paste(setdiff(piece$piece, pp_id), collapse = ', ')} ",
+               "({sum(sp_piece$background & !sp_piece$piece %in% pp_id)} background rows)"))
+} else message("piece polygons not built: no FAO major areas parquet on this machine (set PLACES_FAO)")
+```
+
+## How a run reads it
+
+- `data/explore/range_evidence_species_piece.csv.gz` is the contract: one row per species x piece with `tier`,
+  `background` and `mask`, for every species of the universe.
+- **Background, in the pipeline.** A two-variable option for the `msens-patches` branch of `mpaeu_sdm`, off by default:
+  `OG_M_FROM` (this table) and `OG_M_PIECES` (the piece polygons written above). It is drafted as
+  `scripts/og/patches/pending/og_m_from.patch` (applies to `msens-patches` at `4c90c49`; not yet committed there, and
+  not yet run through a fit). In `.cm_check_ecoregions` the species'
+  background pieces replace the realm selection; the depth band then acts inside them as before, presences that fall
+  outside land on masked cells and are dropped by `mp_prepare_data`, and `log.json` records the pieces
+  (`model_details$m_pieces`). A species absent from the table keeps the OBIS behaviour.
+- **Mask, at ingest.** The pipeline still predicts the whole ocean and ships its own masks, so the final mask is applied
+  when `ingest_og.qmd` brings a model onto the grid, from the same table. Changing the mask rule later needs no refit.
+- Both are recorded per model in the catalog (next section), so a reader can see which pieces a surface was fitted and
+  kept in.
+
+## Species examples
+
+Each map shows the pieces of one species by tier, the IUCN range where there is one (hatched in black dots), the record
+cells (white points) and, where OBIS has published a model, the model's P10 footprint outlined in red. Grey pieces are
+ones no source names.
+
+```{r}
+#| label: fig-examples
+#| fig-cap: "Tiers, range, records and the published OBIS footprint for eight species: six with an IUCN range and two of the gap-fill kind without one."
+#| fig-width: 11
+#| fig-height: 13.5
+#| message: false
+#| warning: false
+
+TIER_COL <- c(expert = "#1b7837", records = "#5aae61", adjacent = "#d9f0d3", stray_record = "#e08214", list_only = "#fee0b6", none = "grey93")
+plot_ex <- function(id, nm) {
+  tr  <- dbGetQuery(con, glue("SELECT piece, tier FROM sp_piece WHERE aphia = {id}"))
+  g   <- grid05 |> left_join(tr, by = "piece") |> mutate(tier = factor(coalesce(tier, "none"), names(TIER_COL)))
+  rng <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM truth05 t JOIN grid05 g USING (idx) WHERE t.aphia = {id} AND t.n05 >= 20"))
+  oc  <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM occ05 o JOIN grid05 g USING (idx) WHERE o.aphia = {id}"))
+  ft  <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM ob05 o JOIN ob_thr th USING (aphia) JOIN grid05 g USING (idx) WHERE o.aphia = {id} AND o.val >= th.p10"))
+  sp  <- dbGetQuery(con, glue("SELECT species, sp_cat FROM taxa WHERE aphia = {id}"))
+  p <- ggplot() + geom_tile(data = g, aes(lon, lat, fill = tier), show.legend = TRUE) + geom_sf(data = land, fill = "grey70", colour = NA)
+  if (nrow(ft))  p <- p + geom_tile(data = ft, aes(lon, lat), fill = "#d7191c", alpha = 0.45)
+  if (nrow(rng)) p <- p + geom_point(data = rng[seq(1, nrow(rng), by = max(1, nrow(rng) %/% 6000)), ], aes(lon, lat), size = 0.05, colour = "black", alpha = 0.6)
+  if (nrow(oc))  p <- p + geom_point(data = oc, aes(lon, lat), size = 0.25, colour = "white", stroke = 0.1, shape = 21, fill = "white")
+  p + scale_fill_manual(values = TIER_COL, drop = FALSE, name = NULL) + coord_sf(expand = FALSE) +
+    labs(x = NULL, y = NULL, title = glue("{nm} ({sp$species}; {sp$sp_cat})"),
+         subtitle = glue("{sum(tr$tier %in% c('expert', 'records'))} background pieces, {sum(tr$tier %in% c('expert', 'records', 'adjacent'))} mask pieces, ",
+                         "{sum(tr$tier == 'stray_record')} stray-record, {sum(tr$tier == 'list_only')} list-only{if (nrow(rng)) '' else '; no IUCN range'}{if (nrow(ft)) '' else '; no published OBIS model read'}")) +
+    theme_minimal(base_size = 9) + theme(plot.title = element_text(size = 10, face = "bold"), plot.subtitle = element_text(size = 8))
+}
+ex_ok <- EX[EX %in% dbGetQuery(con, "SELECT DISTINCT aphia FROM sp_piece")$aphia]
+wrap_plots(imap(ex_ok, \(id, nm) plot_ex(id, nm)), ncol = 2, guides = "collect") & theme(legend.position = "bottom")
+```
+
+What the examples show:
+
+- **Walrus.** SeaLifeBase, and AquaMaps after it, list FAO areas 31, 34 and 41 (the tropical and South Atlantic) as native
+  for the walrus. One record cell in the Gulf of Mexico (0.3 % of its records) is therefore "backed by the list" and enters
+  the background, and the listed pieces next to it enter the mask. The expert range governs this species in the merge, so
+  nothing reaches a score, but it is the failure the rule has left: a wrong list that a stray record happens to confirm.
+- **Kemp's ridley, American lobster, goliath grouper.** Records far from the range (the Indian Ocean, the western and
+  eastern Pacific, the Mediterranean for the lobster) are left out of both the background and the mask (orange): the FAO
+  list does not name those pieces and each holds under 3.3 % of the species' records.
+- **Staghorn coral.** A Caribbean species whose FAO list includes area 51, where 1.8 % of its records sit (misidentified
+  Indo-Pacific *Acropora*): the same failure as the walrus, a wrong list entry confirmed by wrong records. The expert range
+  overrides it here; for a species without one it would stay, which is the case for expert review per species.
+- **Eyed flounder and blue crab** (no IUCN range). The published OBIS models predict suitable habitat through the Indo-Pacific
+  and East Asia (red); the mask keeps the Atlantic and eastern Pacific pieces. The blue crab's introduced Mediterranean
+  range stays in because records support it.
+
+```{r}
+#| label: examples-table
+
+dbGetQuery(con, glue("
+  SELECT t.species, s.piece, s.tier, s.r, s.f, s.w, s.us_poly, s.iucn FROM sp_piece s JOIN taxa t USING (aphia)
+  WHERE s.aphia IN ({paste(ex_ok, collapse = ', ')})")) |>
+  left_join(piece |> transmute(piece, fao_name = FAO_NAMES[as.character(fao)]), by = "piece") |>
+  group_by(species, tier = factor(tier, names(TIER_COL))) |>
+  summarise(pieces = n(), where = paste(sort(unique(fao_name)), collapse = "; "), .groups = "drop") |>
+  kable(caption = "The example species' pieces by tier, with the FAO areas they sit in.")
+```
+
+## Gazetteer and STAC-SDM
+
+Species ranges stay in the STAC-SDM catalog; the gazetteer (`oceanmetrics/places`) holds the shared places a model's
+areas point to.
+
+```{r}
+#| label: gazetteer
+
+mr_dir <- path_dir(path_dir(f_eez))
+mr_in  <- if (dir_exists(mr_dir)) map_dfr(dir_ls(mr_dir, regexp = "/mr_[a-z_]+$"), \(d) {
+  f <- glue("{d}/places.parquet"); if (!file_exists(f)) return(NULL)
+  tryCatch(dbGetQuery(con, glue("SELECT DISTINCT mrgid, '{path_file(d)}' AS collection FROM '{f}' WHERE mrgid IS NOT NULL")), error = \(e) NULL) }) else tibble(mrgid = integer(), collection = character())
+gz <- dbGetQuery(con, glue("SELECT w.mrgid, count(*) AS records FROM worms_sp w JOIN taxa t USING (aphia) WHERE t.in_universe AND w.status NOT IN ({status_sql}) GROUP BY 1")) |>
+  left_join(mr_rec |> select(mrgid, place_type), by = "mrgid") |> mutate(in_gazetteer = mrgid %in% mr_in$mrgid)
+gz |> summarise(places = n(), places_in_gazetteer = sum(in_gazetteer), records_in_gazetteer = sum(records[in_gazetteer]), records = sum(records)) |>
+  mutate(share_of_records = percent(records_in_gazetteer / records, 1)) |> relocate(records, .after = places) |>
+  kable(format.args = list(big.mark = ","), caption = "Marine Regions places named by WoRMS distributions of the universe species, and how many are already in a `mr_*` collection of the gazetteer (the internal copies on this machine).")
+```
+
+| layer | state | action |
+|---|---|---|
+| FAO major fishing areas | `fao_major_areas`, published, `FAO:<code>`, CC BY 4.0 | none: the FAO lists resolve to it today |
+| Costello et al. (2017) marine realms | `costello_marine_realms` on the `feat/sdm-areas` branch, ids `COSTELLO2017:<n>`, not published | merge and publish; check the realm names against the paper's Figure 1 |
+| Pieces (FAO area x realm) | `data/explore/range_evidence_pieces.csv` here | a derived collection (`kind: derive`, the two layers above), both parents CC BY, so the geometry can be published |
+| Marine Regions places reused by WoRMS distributions | the table above; EEZs, IHO seas and the other `mr_*` products are in the gazetteer as reference collections | one more reference collection for the remaining named places (index and link only; Marine Regions asks that its geometry is not republished), with the MRGID as `source_id` so a WoRMS record resolves to a `place_id` |
+| Species ranges (IUCN, FWS, SWOT, critical habitat, DPS) | datasets of the STAC-SDM catalog (`rng_iucn`, `ch_nmfs`, ...) | stay there |
+
+In the STAC-SDM (stac-sdm 1.1.0) each modelled species' Item carries two Area Objects in `sdm:areas`: one with role
+`background` and one with role `mask`, each with `scheme: "fao_area_x_marine_realm"`, the gazetteer URL and the piece ids,
+and a description naming this notebook's rule and version. The tier table itself is the "combined background input": a
+table asset keyed on the piece id (`sdm:spatial_key` scheme `places`), one collection for the round, so a reader can
+re-derive either area or apply a stricter one.
+
+## Limits
+
+- The IUCN range is the reference, not the truth. It over-includes [@jetz2008; @ohara2017], so the false-piece counts are
+  upper bounds, and a "missed" US piece may be one the species does not use. Fish dominate the reference
+  (`r format(sum(rt$sp_cat[rt$rule == "records"] == "fish"), big.mark = ",")` of `r format(sum(rt$rule == "records"), big.mark = ",")` taxa
+  with all three sources); primary producers and turtles have too few taxa to read alone.
+- The sources are not independent. FishBase and SeaLifeBase FAO areas, AquaMaps' lists and IUCN assessments draw on the same
+  literature, so part of the FAO list's agreement with the range is built in. The records are the independent source,
+  which is why the rule never admits a piece to the background on a list alone.
+- A piece is coarse. The rule removes other oceans and far realms, not over-prediction along a coast; that stays with the
+  depth band, the P10 patches and, for the scored surface, the range rules of `obis_range_constraint.qmd`.
+- The records are speciesgrids cells without effort correction, and the 3.3 % test is a share of record cells, not a quality flag.
+  Introduced ranges are kept when a record supports them (the blue crab in Europe): the model should see them, and a
+  native-only mask is a separate decision that WRiMS and the FishBase status flags would support.
+- The effect of the background rule on model skill is not measured here: that needs refits. The seven-species trial
+  machinery (`scripts/og/`) can run the default and the rule side by side on a sample before the full launch.
+
+## Questions for the meeting
+
+1. **Mask generosity.** The proposed mask drops `r percent(ra("mask", "us_omission"), 0.1)` of in-range US pieces against
+   `r percent(ra("union_all", "us_omission"), 0.1)` for the full union, with
+   `r round(ra("union_all", "false_pieces") - ra("mask", "false_pieces"), 1)` fewer false pieces per taxon. Is that the right
+   operating point, or should the released surface use the union and carry the tier as a flag?
+2. **One rule everywhere.** The mask is the same inside and outside US waters so that the US share of a range is not
+   biased. A protective exception (never mask where any source places the species in US waters) would raise US scores.
+3. **The record threshold.** 3.3 % of a species' record cells for a piece no list names, AquaX's number; the sweep shows
+   2 % to 10 % changes little.
+4. **Introduced ranges** stay in when records support them. Native-only would need the WRiMS and FishBase status flags.
+5. **Licence.** The FishBase / SeaLifeBase and AquaMaps lists are CC BY-NC. The tier table is derived from them and from
+   open sources; a fully open version would rest on records and WoRMS alone, at the cost the tables above show.
+
+## References
+
+::: {#refs}
+:::
