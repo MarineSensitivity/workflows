@@ -1,5 +1,5 @@
 # Bio-ORACLE layers the og species need (current period only), via obissdm::get_env_data() = the call OBIS used
-# (mpaeu_sdm/codes/get_env_data.R), narrowed to the variables the 'others' and 'mammals' groups read, for BOTH habitat
+# (mpaeu_sdm/codes/get_env_data.R), narrowed to the variables the 'others', 'mammals' and 'photosynthesizers' groups read, for BOTH habitat
 # depths so that surface-for-all and depth-averaged-turtle runs are covered. skip_exist = TRUE -> idempotent.
 #   Rscript scripts/og/fetch_env_bio_oracle.R           (OG_DATA = ~/_big/sdm/mpaeu)
 # files land as data/env/current/{var}_baseline_{depth}_{variant}.tif, data/env/terrain/{bathymetry_mean,rugosity}.tif
@@ -18,7 +18,10 @@ need <- list(
   so_baseline_2000_2019_depthsurf      = "min",
   o2_baseline_2000_2018_depthsurf      = "min",
   sws_baseline_2000_2019_depthsurf     = "max",
-  siconc_baseline_2000_2020_depthsurf  = "max")
+  siconc_baseline_2000_2020_depthsurf  = "max",
+  # the 'photosynthesizers' group (seagrasses, seaweeds) also reads nitrate and light
+  no3_baseline_2000_2018_depthsurf     = "min",
+  par_mean_baseline_2000_2020_depthsurf = "min")   # lower case: ERDDAP names the variable par_mean_min
 
 for (id in names(need)) {
   for (d in c(id, sub("depthsurf", "depthmean", id))) {
