@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ben Best <ben@ecoquants.com>
+Date: Wed, 9 Dec 2026 23:44:40 +0100
+Subject: [PATCH 7/7] msens patch: accessible area from a per-species piece
+ table (OG_M_FROM, OG_M_PIECES), presences outside it dropped before thinning;
+ input overrides OG_SPECIES_DATASET, OG_SPECIES_LIST, OG_ECOINFO
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018cbtCyoQfLC21gbegdDAw4
+---
+ codes/model_fit.R                    |  7 +++--
+ functions/bootstrap.R                |  2 +-
+ functions/components_model_species.R | 42 +++++++++++++++++++++++++++-
+ functions/model_species.R            | 14 ++++++++++
+ 4 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/codes/model_fit.R b/codes/model_fit.R
+index c287bcf..09702fd 100644
+--- a/codes/model_fit.R
++++ b/codes/model_fit.R
+@@ -57,9 +57,12 @@ outacro <- check_exists("outacro", "mpaeu")
+ # 'all' will model all species. Supply a vector of AphiaIDs to filter
+ sel_species <- check_exists("sel_species", "all")
+ # The path for the species data dataset
+-species_dataset <- "data/species/"
++# msens patch: OG_SPECIES_DATASET = folder of key=<AphiaID>.parquet point files (default: OBIS's data/species/)
++species_dataset <- Sys.getenv("OG_SPECIES_DATASET", "data/species/")
+ # The path for the species list
+-species_list <- recent_file("data", "all_splist")
++# msens patch: OG_SPECIES_LIST = a species list csv with OBIS's columns (default: the most recent data/all_splist_*.csv)
++species_list <- if (nzchar(Sys.getenv("OG_SPECIES_LIST"))) path.expand(Sys.getenv("OG_SPECIES_LIST")) else recent_file("data", "all_splist")
++stopifnot("species list not found" = file.exists(species_list), "species point folder not found" = dir.exists(species_dataset))
+ # Run in parallel? For avoiding parallel, change both to FALSE
+ run_parallel <- ifelse(length(sel_species) > 1 | sel_species == "all", TRUE, FALSE)[1]
+ # Number of cores for parallel processing
+diff --git a/functions/bootstrap.R b/functions/bootstrap.R
+index 1070495..fd36e64 100644
+--- a/functions/bootstrap.R
++++ b/functions/bootstrap.R
+@@ -50,7 +50,7 @@ bootstrap_model <- function(species, iterations = 20,
+     if ("hab_depth" %in% names(log_file)) {
+         hab_depth <- log_file[["hab_depth"]][[1]]
+     } else {
+-        eco_info <- arrow::open_csv_dataset("data/species_ecoinfo.csv") %>%
++        eco_info <- arrow::open_csv_dataset(Sys.getenv("OG_ECOINFO", "data/species_ecoinfo.csv")) %>%  # msens patch: OG_ECOINFO
+             filter(taxonID == species) %>%
+             collect()
+ 
+diff --git a/functions/components_model_species.R b/functions/components_model_species.R
+index 272c129..0b706cd 100644
+--- a/functions/components_model_species.R
++++ b/functions/components_model_species.R
+@@ -36,7 +36,7 @@
+ 
+ # Check habitat
+ .cm_check_habitat <- function(species) {
+-  eco_info <- arrow::open_csv_dataset("data/species_ecoinfo.csv") %>%
++  eco_info <- arrow::open_csv_dataset(Sys.getenv("OG_ECOINFO", "data/species_ecoinfo.csv")) %>%  # msens patch: OG_ECOINFO
+     filter(taxonID == species) %>%
+     collect()
+ 
+@@ -139,6 +139,16 @@
+     c(ecoreg_unique, adj_ecoreg)
+   ),]
+   model_log$model_details$ecoregions_included <- unique(ecoreg_sel$Realm)
++
++  # msens patch: OG_M_FROM replaces the realm selection with the species' background pieces (FAO area x realm)
++  m_sel <- .cm_m_pieces(model_log$taxonID)
++  if (!is.null(m_sel)) {
++    if (verb_1) cli::cli_alert_info("Accessible area from OG_M_FROM: {nrow(m_sel)} piece{?s}")
++    model_log$model_details$m_pieces <- m_sel$piece
++    model_log$model_details$ecoregions_included <- sort(unique(m_sel$Realm))
++    ecoreg_occ <- m_sel
++    ecoreg_sel <- m_sel
++  }
+   
+   ecoreg_sel <- terra::crop(ecoreg_sel, terra::ext(-180, 180, -90, 90))
+ 
+@@ -1494,6 +1504,8 @@ split_ds <- function(sp_occ,
+                       n_background = sum(sp_data$training$presence == 0)),
+     algorithms = algorithms,
+     options = list(hab_depth_override = Sys.getenv("OG_HAB_DEPTH"), bg_from = Sys.getenv("OG_BG_FROM"),
++                   m_from = Sys.getenv("OG_M_FROM"), m_pieces = Sys.getenv("OG_M_PIECES"),
++                   species_dataset = Sys.getenv("OG_SPECIES_DATASET"), species_list = Sys.getenv("OG_SPECIES_LIST"), ecoinfo = Sys.getenv("OG_ECOINFO"),
+                    fitocc_from = Sys.getenv("OG_FITOCC_FROM"), hyp_from = Sys.getenv("OG_HYP_FROM"),
+                    scenarios = if (identical(Sys.getenv("OG_SCENARIOS"), "all")) "all" else "current",
+                    cvpred = isTRUE(getOption("obissdm.cvpred", TRUE))),
+@@ -1537,6 +1549,34 @@ split_ds <- function(sp_occ,
+ }
+ 
+ 
++# msens patch: accessible area from a per-species piece table ----
++# OG_M_FROM = a .parquet or .csv(.gz) with columns aphia, piece, background (TRUE = the piece is in the species'
++# background), as written by workflows/explore_range_evidence.qmd; OG_M_PIECES = a GeoPackage of the piece polygons
++# (piece, realm). Unset = OBIS behaviour: the realms that hold a record plus those within 0.2 degrees of one.
++# a species absent from the table, or with no background piece, also keeps the OBIS behaviour (m_pieces is then
++# missing from log.json). presences outside the pieces fall on masked cells and are dropped by mp_prepare_data.
++.cm_m_env <- new.env()
++.cm_m_pieces <- function(species) {
++  f <- Sys.getenv("OG_M_FROM")
++  if (!nzchar(f)) return(NULL)
++  f <- path.expand(f); g <- path.expand(Sys.getenv("OG_M_PIECES"))
++  stopifnot("OG_M_FROM file not found" = file.exists(f), "OG_M_PIECES (piece polygons) not found" = file.exists(g))
++  if (is.null(.cm_m_env$tbl)) {
++    d <- if (grepl("\\.parquet$", f)) as.data.frame(arrow::read_parquet(f)) else utils::read.csv(f, stringsAsFactors = FALSE)
++    stopifnot("OG_M_FROM needs columns aphia, piece, background" = all(c("aphia", "piece", "background") %in% names(d)))
++    .cm_m_env$tbl <- d[as.logical(d$background) %in% TRUE, c("aphia", "piece")]
++    .cm_m_env$ply <- terra::vect(g)
++    stopifnot("OG_M_PIECES needs columns piece, realm" = all(c("piece", "realm") %in% names(.cm_m_env$ply)))
++  }
++  pc <- .cm_m_env$tbl$piece[.cm_m_env$tbl$aphia == as.numeric(species)]
++  if (!length(pc)) return(NULL)
++  ply <- .cm_m_env$ply[.cm_m_env$ply$piece %in% pc, ]
++  if (!nrow(ply)) return(NULL)
++  ply$Realm <- ply$realm
++  ply
++}
++
++
+ # msens patch: seeding that does not depend on how the species is run ----
+ # furrr(seed = TRUE) switches the worker's RNG kind to L'Ecuyer-CMRG, and set.seed(x) keeps the CURRENT kind, so the same
+ # seed gives a different stream in a batch than in a single-species (Mersenne-Twister) run. Pin the kind explicitly.
+diff --git a/functions/model_species.R b/functions/model_species.R
+index 1a6a846..341f334 100644
+--- a/functions/model_species.R
++++ b/functions/model_species.R
+@@ -208,6 +208,20 @@ model_species <- function(species,
+       model_log$other_details <- c(model_log$other_details, paste("hypothesis pinned to published:", pub_hyp))
+     }
+     
++    # msens patch: with OG_M_FROM, a presence outside the pieces sits on a masked cell. Drop it here, before the
++    # thinning: outqc_sac_mantel() fails on a point with no predictor value and the pipeline then keeps every point.
++    if (!is.null(model_log$model_details$m_pieces)) {
++      on_m <- function(p) !is.na(terra::extract(env$layers[[1]], as.matrix(p[, coord_names]))[, 1])
++      n0 <- nrow(fit_pts)
++      fit_pts <- fit_pts[on_m(fit_pts), , drop = FALSE]
++      if (!is.null(eval_pts)) {
++        eval_pts <- eval_pts[on_m(eval_pts), , drop = FALSE]
++        if (!nrow(eval_pts)) eval_pts <- NULL
++      }
++      model_log$model_details$m_points_dropped <- n0 - nrow(fit_pts)
++      mark("Accessible area", paste0(n0, " -> ", nrow(fit_pts), " points"))
++    }
++
+     # Assess SAC
+     fit_pts_sac <- try(obissdm::outqc_sac_mantel(fit_pts, 
+                                                  env_layers = terra::subset(env$layers, env$hypothesis[[1]]),

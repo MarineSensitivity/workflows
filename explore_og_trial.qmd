@@ -1,0 +1,562 @@
+---
+title: "The gap-fill trial: the same species fitted the OBIS default way and with the new rules"
+subtitle: "Twenty-one species chosen to stress each record rule, fitted with the OBIS pipeline the default way (default points, realms) and with the new rules (filtered points, the proposed fitting area), plus a set that changes the points alone, scored against the IUCN range held out of the fit and against survey absences"
+author: "Ben Best"
+date: "2026-12-10"
+msens:
+  target_name: explore_og_trial
+  workflow_type: explore
+  dependency: [build_og_points]
+  output: data/og/trial_summary.csv
+format: html
+editor_options:
+  chunk_output_type: console
+---
+
+<!--
+READ-ONLY. Reads the trial fits under ~/_big/sdm/og (OG_OUT), written by scripts/og/run_trial.sh:
+  model=ogd  default arm   points as the OBIS pipeline keeps them, fitting area = realms that hold a record
+  model=ogr  rules arm     points after the record rules, fitting area = m_pieces_trial.csv (IUCN range held out)
+  model=ogy  1980 arm      as ogr with a 1980 floor (a few species)
+  model=ogb  points arm    points after the record rules, fitting area = realms (the OBIS default): the points alone
+and the inputs of build_og_points.qmd (~/_big/sdm/og_inputs/gapfill), the IUCN ranges of the release (dist/dataset=rng_iucn),
+the 0.5-degree piece grid of explore_range_evidence.qmd and the cell table of the release (in_usa).
+A species x arm that has not finished is listed as such and left out of the scores: the notebook can be rendered
+while the trial runs. Outputs: data/og/trial_summary.csv, data/og/trial_scores.csv.
+-->
+
+## Why
+
+The launch brief proposed a trial before the gap-fill run: fit about twenty species twice, once as the OBIS
+pipeline does by default and once with the record rules and the proposed fitting area, and look at the maps and the
+scores before spending weeks of computing. This notebook is that look.
+
+- **Default arm**: every OBIS and GBIF record from 1950 on that is not a fossil or living specimen, as OBIS's
+  published point files show its pipeline keeping them (OBIS-flagged absences are not in them; GBIF zero counts are,
+  as presences); fitting area = the marine realms that hold a record.
+- **Rules arm**: the record rules of `build_og_points`; fitting area = the species' background pieces, built
+  **without its IUCN range**, so the range can judge the result. In the run itself a species that has an expert
+  range also gets its range pieces.
+- **1980 arm**: the rules arm with the year floor at 1980, for the species with many old records.
+- **Points arm**: the rules points fitted in the default fitting area (realms). The rules arm changes two things at
+  once, the points and the fitting area; this arm changes the points alone, so the two effects can be told apart.
+
+Neither arm trims the finished map. The map area (mask) of the proposal is applied afterwards, as it would be at
+ingest, and both versions are scored.
+
+## Setup
+
+```{r}
+#| label: setup
+#| message: false
+
+librarian::shelf(
+  arrow, DBI, dplyr, duckdb, fs, ggplot2, glue, here, jsonlite, knitr, purrr, readr, rnaturalearth, scales, sf, stringr,
+  terra, tibble, tidyr, quiet = TRUE)
+options(readr.show_col_types = FALSE, dplyr.summarise.inform = FALSE, knitr.kable.NA = "")
+source(here("libs/paths.R"))      # dir_big, dir_big_v
+source(here("libs/og_points.R"))  # OGP_NC, OGP_NR
+
+dir_run <- path_expand(Sys.getenv("OG_OUT", "~/_big/sdm/og"))
+dir_in  <- path_expand(Sys.getenv("OG_INPUTS_GAPFILL", "~/_big/sdm/og_inputs/gapfill"))
+dir_re  <- path_expand(glue("{dir_big}/explore/range_evidence"))
+dir_dist <- path_expand(glue("{dir_big_v}/marine-atlas/dist"))
+f_merge  <- path_expand(glue("{dir_big_v}/marine-atlas/merge.duckdb"))
+f_sdm    <- path_expand(glue("{dir_big_v}/sdm.duckdb"))
+dir_out  <- here("data/og")
+ARMS <- tribble(
+  ~acro, ~arm,        ~label,
+  "ogd", "default",   "OBIS default",
+  "ogr", "rules",     "new rules",
+  "ogy", "rules1980", "new rules, 1980 floor",
+  "ogb", "rulesbg",   "new points, OBIS fitting area")
+SIDE <- c("ogy", "ogb")   # arms that need not have run for every species
+COL <- c(agrees = "#257de0", missed = "#f47230", added = "#00b894", suitable = "#7d8794")   # the same three as explore_range_evidence (PART_COL); grey = no range to compare with
+
+trial <- read_csv(here("data/og/trial_species.csv"))
+pts   <- read_csv(glue("{dir_out}/points_summary.csv"))
+m_tr  <- read_csv(glue("{dir_in}/m_pieces_trial.csv"))
+tier0 <- read_csv(here("data/explore/range_evidence_species_piece.csv.gz")) |> filter(aphia %in% trial$aphia)
+
+con <- dbConnect(duckdb())
+dbExecute(con, glue("ATTACH '{f_merge}' AS mg (READ_ONLY)")); dbExecute(con, glue("ATTACH '{f_sdm}' AS sdm (READ_ONLY)"))
+q   <- \(sql) dbGetQuery(con, glue(sql, .envir = parent.frame())) |> as_tibble()
+pct <- \(x, d = 0) ifelse(is.na(x), "", paste0(formatC(100 * x, format = "f", digits = d), "%"))
+big <- \(x) ifelse(is.na(x), "", format(round(x), big.mark = ",", scientific = FALSE, trim = TRUE))
+mkm <- \(x) ifelse(is.na(x), "", ifelse(x < 1e5, sprintf("%.3f", x / 1e6), ifelse(x < 1e6, sprintf("%.2f", x / 1e6), sprintf("%.1f", x / 1e6))))   # km2 -> million km2
+
+# grid lookups: area of a 0.05-degree cell by row, piece and in_usa by cell ----
+a_row   <- as.vector(values(cellSize(rast(nrows = OGP_NR, ncols = 1, xmin = 0, xmax = OGP_RES, ymin = -90, ymax = 90), unit = "km")))
+grid05  <- read_parquet(glue("{dir_re}/grid05.parquet")) |> select(idx, piece)
+piece05 <- rep(NA_character_, 720L * 360L); piece05[grid05$idx] <- as.character(grid05$piece)
+cell_row <- \(cell) (cell - 1L) %/% OGP_NC
+cell_col <- \(cell) (cell - 1L) %% OGP_NC
+cell_piece <- \(cell) piece05[(cell_row(cell) %/% 10L) * 720L + cell_col(cell) %/% 10L + 1L]
+usa <- q("SELECT cell_id FROM sdm.cell WHERE in_usa")$cell_id
+```
+
+## What ran
+
+```{r}
+#| label: runs
+
+run_dir  <- \(id, acro) glue("{dir_run}/taxonid={id}/model={acro}")
+run_file <- \(id, acro, what) glue("{run_dir(id, acro)}/taxonid={id}_model={acro}_{what}")
+f_cog    <- \(id, acro) glue("{run_dir(id, acro)}/predictions/taxonid={id}_model={acro}_method=ensemble_scen=current_cog.tif")
+storr_status <- function(acro, ids) {
+  d <- glue("{dir_run}/{acro}_storr")
+  if (!dir_exists(d)) return(rep(NA_character_, length(ids)))
+  st <- storr::storr_rds(d)
+  map_chr(as.character(ids), \(k) if (st$exists(k)) as.character(st$get(k)[[1]])[1] else NA_character_)
+}
+one_run <- function(id, acro) {
+  # a fit still writing has its map before its log: it counts as a model only when all four files are there
+  f <- c(f_cog(id, acro), run_file(id, acro, "what=log.json"), glue("{run_dir(id, acro)}/metrics/taxonid={id}_model={acro}_what=thresholds.parquet"),
+         glue("{run_dir(id, acro)}/metrics/taxonid={id}_model={acro}_method=ensemble_what=cvmetrics.parquet"))
+  if (!all(file_exists(f))) return(tibble(aphia = id, acro, has_model = FALSE))
+  j   <- read_json(f[2], simplifyVector = TRUE)
+  thr <- read_parquet(f[3]) |> filter(model == "ensemble")
+  cv  <- read_parquet(f[4])
+  u   <- \(x) { x <- unlist(x); if (length(x)) x[1] else NA }
+  tibble(aphia = id, acro, has_model = TRUE, n_init = u(j$n_init_points), n_fit = u(j$model_fit_points), n_eval = u(j$model_eval_points),
+         algos = paste(unlist(j$model_good), collapse = " + "), hab_depth = u(j$hab_depth),
+         cbi_cv = mean(cv$cbi[cv$what == "mean" & cv$origin == "avg_fit"], na.rm = TRUE), auc_cv = mean(cv$auc[cv$what == "mean" & cv$origin == "avg_fit"], na.rm = TRUE),
+         cbi_eval = mean(cv$cbi[cv$what == "mean" & cv$origin == "avg_eval"], na.rm = TRUE),
+         p10 = thr$p10[1], n_realms = length(unlist(j$model_details$ecoregions_included)), n_pieces = length(unlist(j$model_details$m_pieces)),
+         minutes = max(as.numeric(j$timings$time_mins)))
+}
+runs <- expand_grid(aphia = trial$aphia, acro = ARMS$acro) |> pmap_dfr(\(aphia, acro) one_run(aphia, acro)) |>
+  group_by(acro) |> mutate(status = storr_status(acro[1], aphia)) |> ungroup() |>
+  mutate(status = case_when(has_model ~ "model", is.na(status) ~ "not run", status == "running" ~ "running", TRUE ~ status)) |>
+  left_join(ARMS, by = "acro") |> left_join(trial |> select(aphia, common, stress), by = "aphia")
+stopifnot("no trial fit found under OG_OUT" = any(runs$has_model))
+runs |> filter(!acro %in% SIDE | status != "not run") |> count(arm = label, status) |> pivot_wider(names_from = status, values_from = n, values_fill = 0) |>
+  kable(caption = "Trial fits by arm and status. `low_data` = under 30 fit points after the pipeline's own thinning; `no_good_model` = no algorithm reached the pipeline's skill floor (CBI 0.3).")
+```
+
+```{r}
+#| label: runs-table
+
+runs |> filter(has_model) |>
+  transmute(species = common, arm = label, `points read` = n_init, `after thinning` = n_fit, `held out` = n_eval, algorithms = algos, layers = hab_depth,
+            `skill, folds (CBI)` = round(cbi_cv, 2), `skill, held-out dataset (CBI)` = round(cbi_eval, 2), `AUC, folds` = round(auc_cv, 2),
+            `threshold (P10)` = p10, `realms or pieces fitted in` = if_else(n_pieces > 0, n_pieces, n_realms), minutes = round(minutes)) |>
+  arrange(species, arm) |> kable(format.args = list(big.mark = ","), caption = "Every finished fit. Skill is the continuous Boyce index (1 = perfect, 0 = no better than chance), averaged over the accepted algorithms: on the spatial folds, and on the one dataset held out before fitting.")
+```
+
+## Scored against the range and the absences
+
+A cell is suitable when the ensemble reaches the model's own P10 threshold (the value 90 % of its training
+presences reach). Areas are in km². For a species with an IUCN range:
+
+- **range covered** = share of the range that is suitable;
+- **outside the range** = share of the suitable area that lies outside the range;
+- **far outside** = suitable area in regions (FAO area × realm pieces) the range does not reach, the error measure
+  of the two explore notebooks;
+- **regions agreed, missed, added** = the same three counts `explore_range_evidence` gives each source, here for a
+  model: a model reaches a region when at least 1,000 km² of it is suitable there. An IUCN polygon is drawn
+  generously (a coastal species gets the whole shelf sea), so the share of range *area* a thresholded model covers is
+  low for every fit; the regions say whether the model is in the right places;
+- **absences called suitable** = share of the trusted absence cells (a survey that also found the species
+  elsewhere, at least two dates, no presence in the cell) that the model calls suitable.
+
+"Trimmed" rows apply the proposed map area, as the ingest would. The default arm is trimmed too, with the same map
+area: that row separates what the trim does from what refitting on the new points and the smaller fitting area does.
+
+```{r}
+#| label: scores
+
+rng_keys <- q("
+  SELECT TRY_CAST(taxon_id AS INT) AS aphia, split_part(mdl_key, '|', 2) AS id FROM mg.taxon_model
+  WHERE taxon_authority = 'worms' AND mdl_key LIKE 'rng_iucn|%' AND TRY_CAST(taxon_id AS INT) IN ({paste(trial$aphia, collapse = ', ')})")
+range_cells <- function(id) {
+  f <- glue("{dir_dist}/dataset=rng_iucn/{rng_keys$id[rng_keys$aphia == id]}.parquet"); f <- f[file_exists(f)]
+  if (!length(f)) return(NULL)
+  unique(unlist(map(f, \(x) read_parquet(x, col_select = "cell_id")$cell_id)))
+}
+abs_cells <- function(id, min_dates = 2) {
+  f <- glue("{dir_in}/absence/key={id}.parquet")
+  if (!file_exists(f)) return(integer())
+  d <- read_parquet(f) |> filter(n_date >= min_dates)
+  as.integer((OGP_NR - 1L - floor((d$decimalLatitude + 90) / OGP_RES)) * OGP_NC + floor((d$decimalLongitude + 180) / OGP_RES) + 1L)
+}
+km2 <- \(cells) sum(a_row[cell_row(cells) + 1L])
+PC_MIN_KM2 <- 1000   # suitable area that puts a model in a region
+model_pieces <- function(s) {
+  pc <- cell_piece(s); ok <- !is.na(pc)
+  if (!any(ok)) return(character())
+  a <- tapply(a_row[cell_row(s[ok]) + 1L], pc[ok], sum)
+  names(a)[a >= PC_MIN_KM2]
+}
+score_one <- function(id, acro, rng, rng_pc, mask_pc, ab) {
+  v    <- values(rast(f_cog(id, acro))[[1]], mat = FALSE)
+  thr  <- runs$p10[runs$aphia == id & runs$acro == acro] * 100
+  suit <- which(v >= thr)
+  one  <- function(s, version) {
+    pc <- cell_piece(s); mp <- model_pieces(s); nr <- is.null(rng)
+    tibble(aphia = id, acro, version, suit_km2 = km2(s), us_cells = sum(s %in% usa),
+           pc_agree = if (nr) NA_integer_ else sum(mp %in% rng_pc), pc_missed = if (nr) NA_integer_ else sum(!rng_pc %in% mp),
+           pc_added = if (nr) NA_integer_ else sum(!mp %in% rng_pc),
+           range_km2 = if (is.null(rng)) NA_real_ else km2(rng), in_range_km2 = if (is.null(rng)) NA_real_ else km2(intersect(s, rng)),
+           far_km2 = if (is.null(rng)) NA_real_ else km2(s[!is.na(pc) & !pc %in% rng_pc]),
+           n_abs = sum(!is.na(v[ab])), abs_suit = sum(ab %in% s))
+  }
+  out <- one(suit, "as fitted")
+  out <- bind_rows(out, one(suit[cell_piece(suit) %in% mask_pc], "trimmed to the map area"))
+  list(score = out, suit = suit)
+}
+done   <- runs |> filter(has_model)
+scored <- map(unique(done$aphia), \(id) {
+  rng     <- range_cells(id)
+  rng_pc  <- tier0$piece[tier0$aphia == id & tier0$iucn]
+  mask_pc <- m_tr$piece[m_tr$aphia == id & m_tr$mask]
+  ab      <- abs_cells(id)
+  r <- map(done$acro[done$aphia == id], \(a) score_one(id, a, rng, rng_pc, mask_pc, ab)) |> set_names(done$acro[done$aphia == id])
+  list(id = id, rng = rng, mask_pc = mask_pc, score = map_dfr(r, "score"), suit = map(r, "suit"))
+}) |> set_names(unique(done$aphia))
+scores <- map_dfr(scored, "score") |> left_join(ARMS, by = "acro") |> left_join(trial |> select(aphia, common, stress), by = "aphia") |>
+  mutate(range_covered = in_range_km2 / range_km2, outside = 1 - in_range_km2 / suit_km2, far_share = far_km2 / suit_km2, abs_called = abs_suit / n_abs,
+         pc_reached = pc_agree / (pc_agree + pc_missed))
+write_csv(scores |> select(aphia, common, stress, arm, version, suit_km2, us_cells, range_km2, in_range_km2, far_km2, range_covered, outside, far_share, pc_agree, pc_missed, pc_added, pc_reached, n_abs, abs_suit, abs_called),
+          glue("{dir_out}/trial_scores.csv"))
+write_csv(runs |> select(aphia, common, stress, arm, status, n_init, n_fit, n_eval, algos, hab_depth, cbi_cv, cbi_eval, auc_cv, p10, n_realms, n_pieces, minutes), glue("{dir_out}/trial_summary.csv"))
+
+scores |> filter(!is.na(range_km2)) |>
+  transmute(species = common, arm = if_else(version == "as fitted", label, paste0(label, ", trimmed")), `suitable (1,000 km²)` = big(suit_km2 / 1000),
+            `range covered` = pct(range_covered), `outside the range` = pct(outside), `far outside (1,000 km²)` = big(far_km2 / 1000), `far outside, share` = pct(far_share),
+            `regions agreed` = pc_agree, missed = pc_missed, added = pc_added, `US cells` = big(us_cells)) |>
+  arrange(species, arm) |> kable(align = "llrrrrrrrrr", caption = "Species with an IUCN range: the suitable area of each fit against the range.")
+```
+
+```{r}
+#| label: scores-absence
+
+# the default as fitted and trimmed, every other fit trimmed (a fit made in a smaller fitting area is not meant to be read outside its map area)
+ab_ser <- c("OBIS default", paste0(ARMS$label[match(c("ogd", "ogb", "ogr", "ogy"), ARMS$acro)], ", trimmed"))
+scores |> filter(acro == "ogd" | version == "trimmed to the map area") |>
+  mutate(series = factor(if_else(version == "as fitted", label, paste0(label, ", trimmed")), ab_ser)) |>
+  group_by(aphia) |> filter(max(n_abs) >= 10) |> mutate(n_abs = max(n_abs)) |> ungroup() |> arrange(series) |>
+  transmute(species = common, `absence cells` = n_abs, series, called = pct(abs_called)) |>
+  pivot_wider(names_from = series, values_from = called) |> arrange(species) |>
+  kable(align = "lrrrrrr", caption = "Species with at least ten trusted absence cells: the share each fit calls suitable. An absence in a suitable cell is not an error by itself (suitable is not occupied), and the cells are few, so read the difference between fits, not the level.")
+```
+
+### Both arms side by side
+
+```{r}
+#| label: paired
+
+paired <- scores |> filter(acro %in% c("ogd", "ogr"), (acro == "ogd" & version == "as fitted") | (acro == "ogr" & version == "trimmed to the map area")) |>
+  select(aphia, common, stress, acro, suit_km2, range_covered, outside, far_km2, far_share, pc_agree, pc_missed, pc_added, us_cells, abs_called) |>
+  pivot_wider(names_from = acro, values_from = c(suit_km2, range_covered, outside, far_km2, far_share, pc_agree, pc_missed, pc_added, us_cells, abs_called)) |>
+  left_join(runs |> filter(acro %in% c("ogd", "ogr")) |> select(aphia, acro, cbi_cv, cbi_eval, n_init) |> pivot_wider(names_from = acro, values_from = c(cbi_cv, cbi_eval, n_init)), by = "aphia") |>
+  filter(!is.na(suit_km2_ogd), !is.na(suit_km2_ogr))
+paired |> transmute(species = common, stresses = stress,
+                    `points, default` = big(n_init_ogd), `points, rules` = big(n_init_ogr),
+                    `range covered, default` = pct(range_covered_ogd), `rules` = pct(range_covered_ogr),
+                    `far outside (1,000 km²), default` = big(far_km2_ogd / 1000), `rules ` = big(far_km2_ogr / 1000),
+                    `regions agreed / missed / added, default` = if_else(is.na(pc_agree_ogd), "", paste(pc_agree_ogd, pc_missed_ogd, pc_added_ogd, sep = " / ")),
+                    `rules   ` = if_else(is.na(pc_agree_ogr), "", paste(pc_agree_ogr, pc_missed_ogr, pc_added_ogr, sep = " / ")),
+                    `US cells, default` = big(us_cells_ogd), ` rules` = big(us_cells_ogr),
+                    `skill (CBI), default` = round(cbi_cv_ogd, 2), `rules  ` = round(cbi_cv_ogr, 2)) |>
+  kable(align = "llrrrrrrrrrrrr", caption = "Species with both arms finished: the default fit as fitted against the rules fit trimmed to its map area (what each approach would hand the toolkit).")
+```
+
+```{r}
+#| label: fig-paired
+#| fig-cap: "Each species with an IUCN range and both arms finished. Left: share of the range's regions the model reaches. Middle: share of the range area that is suitable. Right: share of the model's suitable area that lies in regions the range does not reach. Grey = OBIS default points (filled as fitted, open after the trim), violet = new points, trimmed (open fitted in OBIS's fitting area, filled in the new one). Colours are kept apart from the agree / missed / added of the maps. A good change moves right on the first two panels and left on the third."
+#| fig-height: 6.5
+#| fig-width: 10
+
+MEAS <- c(pc_reached = "regions of the range reached", range_covered = "range area covered", far_share = "model area far outside the range")
+SER  <- c("OBIS default, as fitted", "OBIS default, trimmed", "new points, OBIS fitting area, trimmed", "new rules, trimmed")
+pp <- scores |> filter(!is.na(range_km2), acro == "ogd" | (acro %in% c("ogr", "ogb") & version == "trimmed to the map area")) |>
+  group_by(aphia) |> filter(all(c("ogd", "ogr") %in% acro)) |> ungroup() |>
+  mutate(series = factor(case_when(acro == "ogr" ~ SER[4], acro == "ogb" ~ SER[3], version == "as fitted" ~ SER[1], TRUE ~ SER[2]), SER)) |>
+  select(common, series, all_of(names(MEAS))) |> pivot_longer(all_of(names(MEAS)), names_to = "measure", values_to = "val") |>
+  mutate(measure = factor(MEAS[measure], MEAS))
+if (nrow(pp)) {
+  ord <- pp |> filter(measure == MEAS[["far_share"]], series == SER[1]) |> arrange(val) |> pull(common)
+  ggplot(pp, aes(val, factor(common, ord))) +
+    geom_line(aes(group = common), colour = "grey75", linewidth = 0.6) +
+    geom_point(aes(colour = series, shape = series), size = 2.6, fill = "white", stroke = 1) +
+    facet_wrap(~measure) +
+    scale_x_continuous(labels = label_percent(), limits = c(0, 1), breaks = c(0, 0.5, 1)) +
+    scale_colour_manual(values = setNames(c("#7d8794", "#7d8794", "#6a4ce2", "#6a4ce2"), SER), name = NULL, drop = TRUE) +
+    scale_shape_manual(values = setNames(c(16, 21, 21, 16), SER), name = NULL, drop = TRUE) +
+    labs(x = NULL, y = NULL) + theme_minimal(base_size = 11) +
+    theme(legend.position = "top", panel.grid.minor = element_blank(), panel.grid.major.y = element_blank(), strip.text = element_text(hjust = 0, face = "bold"),
+          panel.spacing.x = unit(30, "pt"))
+}
+```
+
+### Points or fitting area
+
+The rules arm changes the points and the fitting area together. The points arm changes the points alone: with the
+default arm on one side and the rules arm on the other it shows which of the two moves the result. All three are
+trimmed to the same map area here, so the trim itself is held constant.
+
+```{r}
+#| label: three-way
+
+A3 <- c(ogd = "A", ogb = "B", ogr = "C")
+tw <- scores |> filter(!is.na(range_km2), version == "trimmed to the map area", acro %in% names(A3)) |>
+  left_join(runs |> select(aphia, acro, n_fit, p10), by = c("aphia", "acro")) |>
+  group_by(aphia) |> filter(all(names(A3) %in% acro)) |> ungroup() |>
+  select(aphia, common, acro, n_fit, p10, range_covered, far_km2, pc_reached, pc_added) |>
+  pivot_wider(names_from = acro, values_from = c(n_fit, p10, range_covered, far_km2, pc_reached, pc_added))
+if (nrow(tw)) {
+  tw |> arrange(range_covered_ogr - range_covered_ogd) |>
+    transmute(species = common,
+              `points fitted, A` = big(n_fit_ogd), `B` = big(n_fit_ogb), `C` = big(n_fit_ogr),
+              `threshold (P10), A` = round(p10_ogd, 2), `B ` = round(p10_ogb, 2), `C ` = round(p10_ogr, 2),
+              `range covered, A` = pct(range_covered_ogd), `B  ` = pct(range_covered_ogb), `C  ` = pct(range_covered_ogr),
+              `far outside (1,000 km²), A` = big(far_km2_ogd / 1000), `B   ` = big(far_km2_ogb / 1000), `C   ` = big(far_km2_ogr / 1000),
+              `regions added, A` = pc_added_ogd, `B    ` = pc_added_ogb, `C    ` = pc_added_ogr) |>
+    kable(align = "lrrrrrrrrrrrrrrr", caption = "Species with a range and all three fits, each trimmed to the same map area. A = OBIS default (default points, realms). B = new points in OBIS's fitting area (realms). C = new rules (new points, the proposed fitting area). A to B is the effect of the points, B to C that of the fitting area. Sorted by the change in range covered from A to C.")
+} else cat("No species has all three fits yet.")
+```
+
+The threshold is the part of a fit that moves most between the three. Each fit sets its own P10 (the suitability
+below which a tenth of its fitted points fall), and a fit with a lower threshold calls more area suitable, inside
+the range and outside it. The table pairs the three fits of each species and asks how often the fit with the higher
+threshold is the one that covers less of the range.
+
+```{r}
+#| label: threshold-swing
+
+tl <- scores |> filter(!is.na(range_km2), version == "trimmed to the map area", acro %in% names(A3)) |>
+  left_join(runs |> select(aphia, acro, p10), by = c("aphia", "acro")) |> filter(!is.na(p10)) |>
+  transmute(aphia, fit = A3[acro], p10, range_covered)
+tp <- inner_join(tl, tl, by = "aphia", suffix = c("_1", "_2"), relationship = "many-to-many") |> filter(fit_1 < fit_2) |>
+  mutate(d_p10 = p10_2 - p10_1, d_cov = range_covered_2 - range_covered_1)
+p10_rng <- tl |> group_by(aphia) |> filter(n() == length(A3)) |> summarise(rng = max(p10) - min(p10))
+if (nrow(tp)) {
+  tp |> group_by(pair = paste(fit_1, "and", fit_2)) |>
+    summarise(species = n(), opposite = sum(sign(d_p10) * sign(d_cov) < 0), rho = cor(d_p10, d_cov, method = "spearman")) |>
+    bind_rows(tibble(pair = "all pairs", species = nrow(tp), opposite = sum(sign(tp$d_p10) * sign(tp$d_cov) < 0),
+                     rho = cor(tp$d_p10, tp$d_cov, method = "spearman"))) |>
+    transmute(`fits compared` = pair, `species` = species, `higher threshold, lower coverage` = opposite,
+              `rank correlation of the two differences` = round(rho, 2)) |>
+    kable(align = "lrrr", caption = "Pairs of fits of the same species, each trimmed to the same map area: how often the fit with the higher P10 threshold covers less of the range, and the rank correlation between the difference in threshold and the difference in range covered.")
+} else cat("No pairs of fits to compare yet.")
+```
+
+A species whose fit kept one algorithm has no ensemble and is not scored here: the points arm of the Atlantic devil
+ray kept random forest alone, so it has 18 species where the other two arms have 19.
+
+### What the trim leaves outside the range
+
+The regions the trimmed rules fit still adds beyond the range, by why the region is in the map area. This is the
+part of the over-prediction the map-area rule lets through.
+
+```{r}
+#| label: added-why
+
+why <- map_dfr(scored, \(s) {
+  if (is.null(s$rng) || is.null(s$suit$ogr)) return(NULL)
+  suit <- s$suit$ogr; suit <- suit[cell_piece(suit) %in% s$mask_pc]
+  if (!length(suit)) return(NULL)
+  a <- tapply(a_row[cell_row(suit) + 1L], cell_piece(suit), sum)
+  tibble(aphia = s$id, piece = names(a), km2 = as.numeric(a)) |> filter(km2 >= PC_MIN_KM2, !piece %in% tier0$piece[tier0$aphia == s$id & tier0$iucn])
+}) |> left_join(m_tr |> select(aphia, piece, tier, f, w), by = c("aphia", "piece")) |>
+  mutate(reason = case_when(tier == "records"         ~ "holds records that pass the rules",
+                            tier == "adjacent" & (f | w) ~ "next to a record region, and a published list names it",
+                            tier == "adjacent"        ~ "next to a record region, no list names it",
+                            TRUE                      ~ coalesce(tier, "other"))) |>
+  left_join(trial |> select(aphia, common), by = "aphia")
+why |> group_by(reason) |> summarise(regions = n(), species = n_distinct(aphia), km2 = sum(km2), most = paste(head(names(sort(table(common), decreasing = TRUE)), 3), collapse = ", ")) |>
+  arrange(desc(regions)) |> transmute(`why the region is in the map area` = reason, regions, species, `suitable area (1,000 km²)` = big(km2 / 1000), `most regions in` = most) |>
+  kable(align = "lrrrl", caption = "Regions outside the IUCN range where the trimmed rules fit still has at least 1,000 km² suitable, all species with a range together.")
+```
+
+Two of these are flaws of the rule and not of a model. The California spiny lobster keeps the Gulf of Mexico because
+the piece adjacency (0.5-degree cells that touch, at least five contacts) joins the Pacific and the Caribbean across
+the Isthmus of Panama. The count below is how far that one link reaches in the table of the whole run.
+
+```{r}
+#| label: adj-land
+
+# the only piece pairs that touch across land and not by sea: the Caribbean piece and the two Pacific pieces behind Panama
+LAND_PAIRS <- tibble(a = c("31-11", "31-11", "77-11", "77-12"), b = c("77-11", "77-12", "31-11", "31-11"))
+dbWriteTable(con, "grid05", grid05, temporary = TRUE)
+dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE piece_adj AS {ogp_adj_sql('grid05')}"))
+dbWriteTable(con, "land_pairs", LAND_PAIRS, temporary = TRUE)
+stopifnot("the land pairs are not in the adjacency" = q("SELECT count(*) AS n FROM piece_adj JOIN land_pairs USING (a, b)")$n == nrow(LAND_PAIRS))
+adj_land <- q("
+  WITH m AS (SELECT * FROM read_csv('{dir_in}/m_pieces.csv')),
+  s AS (SELECT m.aphia, m.piece, count(*) FILTER (WHERE l.a IS NULL) AS by_sea
+        FROM m JOIN piece_adj j ON j.b = m.piece JOIN m k ON k.aphia = m.aphia AND k.piece = j.a AND k.background
+        LEFT JOIN land_pairs l ON l.a = j.a AND l.b = j.b
+        WHERE m.tier = 'adjacent' GROUP BY 1, 2)
+  SELECT (SELECT count(DISTINCT aphia) FROM m) AS species, (SELECT count(*) FROM m WHERE tier = 'adjacent') AS adjacent,
+         count(*) FILTER (WHERE by_sea = 0) AS only_across_land, count(DISTINCT aphia) FILTER (WHERE by_sea = 0) AS species_affected FROM s")
+adj_land |> transmute(`species in the run table` = big(species), `neighbour regions in their map areas` = big(adjacent),
+                      `of those, a neighbour only across Panama` = big(only_across_land), `species affected` = big(species_affected)) |>
+  kable(align = "rrrr", caption = "The run's map-area table (`m_pieces.csv`): regions that are in a species' map area as a neighbour of its fitting area, and how many of them are a neighbour only across the Isthmus of Panama.")
+```
+
+The other is the walrus: its FAO list names the tropical Atlantic, a few records off the US east coast (0.2 % of its
+records) pass because that list names their region too, and the neighbour rule then carries the map area to the
+Caribbean. The Mediterranean shows the opposite: the Strait of Gibraltar is narrower than five contacts, so no
+Atlantic piece counts as its neighbour.
+
+## Maps
+
+Two rows per species, one panel per fit. The first row is the whole frame the fits reach, which is where
+over-prediction shows; the second is the same picture framed on the range (for a species without one, on the trimmed
+rules fit), which is where coverage shows. Each panel shows the model's suitable area against the IUCN range:
+**blue** where both agree, **green** where the model adds area outside the range, **orange** where the range is and
+the model is not (the colours of `explore_range_evidence`). A species without a range is drawn in grey. The rules
+panels are trimmed to the proposed map area. The points arm is not mapped (it is in the tables and the figure above).
+
+```{r}
+#| label: maps
+#| results: asis
+#| fig-height: 3.3
+#| fig-width: 10
+
+sf_use_s2(FALSE)
+# land on -180..180 and the same land on 0..360, cut at the prime meridian first (a polygon shifted whole smears across the map)
+land_of <- function(scale) {
+  l <- ne_countries(scale = scale, returnclass = "sf") |> st_geometry()
+  list(`FALSE` = l, `TRUE` = suppressWarnings(suppressMessages(st_shift_longitude(st_break_antimeridian(st_make_valid(l), lon_0 = 180)))))
+}
+LAND <- list(world = land_of(110), zoom = land_of(50))
+agg_cells <- \(cells, fac) unique((cell_row(cells) %/% fac) * (OGP_NC %/% fac) + cell_col(cells) %/% fac)
+cell_xy   <- \(k, fac) tibble(lon = -180 + (k %% (OGP_NC %/% fac) + 0.5) * OGP_RES * fac, lat = 90 - (k %/% (OGP_NC %/% fac) + 0.5) * OGP_RES * fac)
+LV <- if_else(ARMS$acro == "ogd", ARMS$label, paste0(ARMS$label, ", trimmed"))
+panel_cells <- function(s, fac) {
+  rk <- if (is.null(s$rng)) integer() else agg_cells(s$rng, fac)
+  imap_dfr(s$suit[names(s$suit) != "ogb"], \(suit, acro) {
+    if (acro != "ogd") suit <- suit[cell_piece(suit) %in% s$mask_pc]
+    sk <- agg_cells(suit, fac)
+    bind_rows(cell_xy(intersect(sk, rk), fac) |> mutate(k = "agrees"), cell_xy(setdiff(sk, rk), fac) |> mutate(k = if (length(rk)) "added" else "suitable"),
+              cell_xy(setdiff(rk, sk), fac) |> mutate(k = "missed")) |> mutate(acro = acro)
+  })
+}
+map_species <- function(s) {
+  id <- s$id; nm <- trial$common[trial$aphia == id]
+  d <- panel_cells(s, 5L)   # the whole frame is drawn at 0.25 degrees
+  if (!nrow(d)) return(invisible(NULL))
+  # a species whose range (without one: whose trimmed rules fit) is narrower on 0..360 is drawn there
+  ref_of <- \(d) if (any(d$k %in% c("agrees", "missed"))) d[d$k %in% c("agrees", "missed"), ] else if (any(d$acro != "ogd")) d[d$acro != "ogd", ] else d
+  ref   <- ref_of(d)
+  shift <- diff(range(ref$lon %% 360)) < diff(range(ref$lon)) - 20
+  lon_of <- \(x) if (shift) x %% 360 else x
+  sc <- scores |> filter(aphia == id, (acro == "ogd" & version == "as fitted") | (acro %in% c("ogr", "ogy") & version == "trimmed to the map area")) |>
+    mutate(panel = if_else(acro == "ogd", label, paste0(label, ", trimmed")),
+           txt = if_else(is.na(range_km2), glue("suitable {mkm(suit_km2)} M km²"),
+                         glue("covers {pct(range_covered)} of the range area; {pct(outside)} of the model is outside it\nregions agreed {pc_agree}, missed {pc_missed}, added {pc_added}; far outside {mkm(far_km2)} M km²")))
+  draw <- function(d, fac, xl, yl, land, with_text) {
+    d <- d |> left_join(ARMS, by = "acro") |> mutate(panel = if_else(acro == "ogd", label, paste0(label, ", trimmed"))) |>
+      left_join(sc |> select(panel, txt), by = "panel") |> arrange(match(panel, LV)) |>
+      mutate(lon = lon_of(lon), panel2 = if (with_text) paste0(panel, "\n", txt) else paste0(panel, ", framed on the range"), panel2 = factor(panel2, unique(panel2))) |>
+      filter(lon >= xl[1], lon <= xl[2], lat >= yl[1], lat <= yl[2])
+    ggplot(d) +
+      geom_sf(data = land[[as.character(shift)]], fill = "grey93", colour = NA) +
+      geom_tile(aes(lon, lat, fill = k, colour = k), width = OGP_RES * fac, height = OGP_RES * fac, linewidth = 0.15) +   # the outline closes the hairlines between rows
+      scale_colour_manual(values = COL, guide = "none") +
+      scale_fill_manual(values = COL, breaks = c("agrees", "added", "missed", "suitable"),
+                        labels = c(agrees = "model and range agree", added = "model adds (outside the range)", missed = "model misses (range only)", suitable = "suitable"), name = NULL, drop = TRUE) +
+      coord_sf(xlim = xl, ylim = yl, expand = FALSE, default_crs = NULL) + facet_wrap(~panel2, nrow = 1) +
+      labs(x = NULL, y = NULL) + theme_minimal(base_size = 9) +
+      theme(legend.position = if (with_text) "none" else "bottom", legend.key.size = unit(8, "pt"), panel.grid = element_blank(), axis.text = element_blank(), axis.ticks = element_blank(),
+            strip.text = element_text(hjust = 0, size = 7.5, lineheight = 1.05), panel.border = element_rect(fill = NA, colour = "grey80", linewidth = 0.3))
+  }
+  xw <- range(lon_of(d$lon)) + c(-4, 4); yw <- pmax(pmin(range(d$lat) + c(-4, 4), 88), -88)
+  # the frame on the range: its extent plus a fifth, at least 12 degrees wide, drawn finer the smaller it is
+  rx <- range(lon_of(ref$lon)); ry <- range(ref$lat)
+  pad <- \(r, m) { w <- max(diff(r) * 1.4, m); mean(r) + c(-0.5, 0.5) * w }
+  xz <- pad(rx, 12); yz <- pmax(pmin(pad(ry, 8), 88), -88)
+  fz <- if (diff(xz) <= 30) 1L else if (diff(xz) <= 90) 2L else 5L
+  cat("\n\n### ", nm, "\n\n", trial$why[trial$aphia == id], ".\n\n", sep = "")
+  print(draw(d, 5L, xw, yw, LAND$world, TRUE))
+  cat("\n\n")
+  if (diff(xz) < 0.8 * diff(xw)) { print(draw(if (fz == 5L) d else panel_cells(s, fz), fz, xz, yz, LAND$zoom, FALSE)); cat("\n\n") }
+}
+walk(scored[as.character(intersect(trial$aphia, names(scored)))], map_species)
+```
+
+## What the trial says
+
+```{r}
+#| label: findings
+
+fin <- paired |> filter(!is.na(range_covered_ogd))
+dtr <- scores |> filter(acro == "ogd", version == "trimmed to the map area", aphia %in% fin$aphia) |> arrange(match(aphia, fin$aphia))
+f1  <- \(x) formatC(x, format = "f", digits = 1)
+med <- \(x) if (length(x)) median(x, na.rm = TRUE) else NA_real_   # the points arm may have no finished fit yet
+n_done <- runs |> filter(acro %in% c("ogd", "ogr")) |> group_by(aphia) |> summarise(both = all(has_model)) |> pull(both) |> sum()
+```
+
+Read with the number of finished pairs in mind: **`r n_done` of `r nrow(trial)` species have both arms fitted**
+(`r nrow(fin)` of them with an IUCN range).
+
+- **Range covered**: median `r pct(median(fin$range_covered_ogd))` under the default and
+  `r pct(median(fin$range_covered_ogr))` under the rules, trimmed
+  (`r sum(fin$range_covered_ogr > fin$range_covered_ogd)` species up, `r sum(fin$range_covered_ogr < fin$range_covered_ogd)` down).
+- **Regions**: of the regions the range reaches, the default reaches a median `r pct(median(fin$pc_agree_ogd / (fin$pc_agree_ogd + fin$pc_missed_ogd)))`
+  and the rules, trimmed, `r pct(median(fin$pc_agree_ogr / (fin$pc_agree_ogr + fin$pc_missed_ogr)))`; regions added
+  beyond the range: median `r median(fin$pc_added_ogd)` under the default and `r median(fin$pc_added_ogr)` under the rules.
+- **Far outside the range**: median `r big(median(fin$far_km2_ogd) / 1000)` thousand km² under the default and
+  `r big(median(fin$far_km2_ogr) / 1000)` thousand km² under the rules, trimmed; it fell for
+  `r sum(fin$far_km2_ogr < fin$far_km2_ogd)` of `r nrow(fin)` species and rose for `r sum(fin$far_km2_ogr > fin$far_km2_ogd)`.
+- **Trim or refit?** The default fit trimmed with the same map area covers a median `r pct(median(dtr$range_covered))`
+  of the range area and keeps `r big(median(dtr$far_km2) / 1000)` thousand km² far outside it
+  (rules, trimmed: `r pct(median(fin$range_covered_ogr))` and `r big(median(fin$far_km2_ogr) / 1000)`). The trimmed default covers more of the range
+  than the trimmed rules fit for `r sum(dtr$range_covered > fin$range_covered_ogr)` of `r nrow(fin)` species.
+- **What the trim leaves**: the trimmed rules fits still add `r nrow(why)` regions beyond the ranges over
+  `r n_distinct(why$aphia)` species; `r sum(why$tier == "adjacent", na.rm = TRUE)` of them are in the map area only as
+  neighbours of a record region (`r sum(why$tier == "adjacent" & (why$f | why$w), na.rm = TRUE)` of those named by a
+  published list), `r sum(why$tier == "records", na.rm = TRUE)` hold records that pass the rules.
+- **Points or fitting area?** For the `r nrow(tw)` species with a range and all three fits, each trimmed to the same
+  map area, the median range area covered is `r pct(med(tw$range_covered_ogd))` with the default points,
+  `r pct(med(tw$range_covered_ogb))` with the new points in OBIS's fitting area and `r pct(med(tw$range_covered_ogr))`
+  with the new points in the proposed fitting area. Changing the points alone lowered coverage for
+  `r sum(tw$range_covered_ogb < tw$range_covered_ogd)` species and raised it for `r sum(tw$range_covered_ogb > tw$range_covered_ogd)`;
+  changing the fitting area on top lowered it for `r sum(tw$range_covered_ogr < tw$range_covered_ogb)` and raised it for
+  `r sum(tw$range_covered_ogr > tw$range_covered_ogb)`. Median threshold (P10): `r round(med(tw$p10_ogd), 2)`,
+  `r round(med(tw$p10_ogb), 2)`, `r round(med(tw$p10_ogr), 2)`; median area far outside the range (thousand km²):
+  `r big(med(tw$far_km2_ogd) / 1000)`, `r big(med(tw$far_km2_ogb) / 1000)`, `r big(med(tw$far_km2_ogr) / 1000)`.
+- **The threshold moves more than the model.** Between the three fits of one species the P10 threshold differs by a
+  median `r round(med(p10_rng$rng), 2)`, and by more than 0.2 for `r sum(p10_rng$rng > 0.2)` of `r nrow(p10_rng)`
+  species. In `r sum(sign(tp$d_p10) * sign(tp$d_cov) < 0)` of `r nrow(tp)` pairs of fits the one with the higher
+  threshold covers less of the range (rank correlation
+  `r if (nrow(tp) > 2) round(cor(tp$d_p10, tp$d_cov, method = "spearman"), 2) else NA`). Most of the difference in
+  coverage between arms is therefore the threshold and not the points or the fitting area, and the threshold is
+  applied after the fit: it can be chosen at ingest without refitting.
+- **Cold-water species and the smaller fitting area.** The three species whose area far outside the range grows most
+  under the proposed fitting area are the walrus and the two right whales. With the same points in OBIS's fitting
+  area it stays near the default for the walrus and the North Pacific right whale and about halfway for the North
+  Atlantic right whale (table above), so most of the growth comes from the smaller fitting area. A likely cause,
+  not tested here: that area holds only cold regions for them, so the model never sees a warm coast as background.
+- **Skill on the spatial folds** (CBI): median `r round(median(paired$cbi_cv_ogd, na.rm = TRUE), 2)` default,
+  `r round(median(paired$cbi_cv_ogr, na.rm = TRUE), 2)` rules. The two are not measured on the same points (each arm
+  is tested on its own records and its own background), so a difference here is weak evidence either way.
+- **US cells** the toolkit would receive: `r sum(paired$us_cells_ogr < paired$us_cells_ogd)` species fewer,
+  `r sum(paired$us_cells_ogr > paired$us_cells_ogd)` more under the rules.
+
+## Limits
+
+- Range *area* covered is low for every fit because an IUCN polygon is generalised and P10 is a strict threshold for
+  the tree-based algorithms; read it between arms, and read the regions for whether a model is in the right places.
+- The IUCN range is itself generous and is held out only of the fitting area: the species were chosen with the
+  range in view, so they are illustrations of each rule and not a random sample.
+- One fit per species and arm, one seed: differences of a few percent are within what a refit would move.
+- The default arm is the OBIS default **as this notebook's builder reproduces it** (no outlier steps, 2026 snapshots),
+  not OBIS's published model.
+- P10 is each model's own threshold, so an arm with stray records has a lower bar: part of the difference in
+  suitable area is the threshold, as it would be in use.
+- The map area counts a region next to a species' regions as a neighbour on the 0.5-degree grid, and that adjacency
+  crosses land: the California spiny lobster keeps the Gulf of Mexico and the Caribbean after the trim (a few stray
+  records there, joined to the Pacific across the Isthmus of Panama). Neighbours should be joined by sea; the trim
+  is applied after the fit, so the fix needs no refit.
+- Eelgrass needs the nitrate and light layers; a species whose group lacks a layer is listed as failed.
+
+```{r}
+#| label: teardown
+#| include: false
+
+dbDisconnect(con, shutdown = TRUE)
+```

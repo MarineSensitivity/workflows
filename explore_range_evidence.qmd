@@ -29,8 +29,9 @@ RANGE_EV_NO_FETCH=1 renders from what the caches hold and fetches nothing (the p
 RANGE_EV_OBIS_CORES sets the parallel readers of the OBIS models (default 8). BUILD_MEMORY_GB (6), BUILD_THREADS (4).
 
 DERIVED CACHES under {dir_big}/explore/range_evidence/*.parquet: a re-render reads them; REDO_EXPLORE=1 rebuilds them.
-Outputs in data/explore/: range_evidence_rules.csv, range_evidence_agreement.csv, range_evidence_pieces.csv,
-range_evidence_species.csv and range_evidence_species_piece.csv.gz (the table a pipeline run reads).
+Outputs in data/explore/: range_evidence_rules.csv, range_evidence_agreement.csv, range_evidence_congruence.csv (overlap,
+missed and added per source), range_evidence_pieces.csv, range_evidence_species.csv and range_evidence_species_piece.csv.gz
+(the table a pipeline run reads).
 -->
 
 ## Why
@@ -647,6 +648,208 @@ Read alone, the three behave differently:
   `r round(fao_x, 0)` times the range.
 - **Records sit in between**: a median `r percent(rec_med, 1)` of the range in `r round(rec_x, 0)` times its area.
 
+### Overlap, missed and added
+
+"Range kept" is one of three parts. Laid over the IUCN range, a source's footprint splits the two into:
+
+- **overlap**: the part of the range the source covers;
+- **missed**: the part of the range the source does not reach (overlap and missed are shares of the range and sum to 100 %);
+- **added**: the part of the source that lies outside the range, given as a share of the source's own footprint and as a
+  multiple of the range area.
+
+Each is measured two ways. **By area**, on 0.5 degree cells weighted by their ocean area and by the share of the cell the
+range covers. **By pieces**, counting the pieces a source names against the pieces in range, for the sources the rule
+reads in pieces. Area alone misleads: a piece is a whole ocean region and most ranges are a strip of coast or shelf, so
+any source read in pieces "adds" many times the range in open water that the pipeline's depth band never admits. The
+piece count asks the question the rule asks: is this region one the species lives in. Two rows are kept at the source's
+own grain (the 0.5 degree cells that hold a record, and the WoRMS places as polygons); the proposed background and mask
+are scored as the rule draws them for a species with no expert range.
+
+```{r}
+#| label: congruence
+
+# every source's footprint against the IUCN range: what it covers, what it misses, what it adds.
+# an FAO area is a whole number of pieces, so the FAO list is the same footprint at cell and at piece grain
+CONG <- c(records_cells  = "records: the cells they occupy", records = "records: the pieces that hold one",
+          fao_list       = "FAO-area list", worms_polygons = "WoRMS places, as polygons", worms = "WoRMS places: the pieces they sit in",
+          lists_both     = "FAO list and WoRMS (pieces both name)", lists_either = "FAO list or WoRMS (pieces either names)",
+          background     = "proposed background", mask = "proposed mask")
+cong <- dbGetQuery(con, "
+  WITH x AS (
+    SELECT aphia, rule AS source, adm_km2 AS src_km2, recall_km2 * range_km2 AS hit_km2, tp AS n_agree, fn AS n_missed, fp AS n_added
+    FROM rule_taxon WHERE rule IN ('records', 'fao_list', 'worms', 'lists_both', 'lists_either', 'background', 'mask')
+    UNION ALL
+    SELECT aphia, 'worms_polygons', adm_km2, recall_km2 * range_km2, NULL, NULL, NULL FROM worms_cell
+    UNION ALL
+    SELECT o.aphia, 'records_cells', sum(g.area_km2), sum(g.area_km2 * least(1, coalesce(t.n05, 0) / 100.0)), NULL, NULL, NULL
+    FROM occ05 o JOIN grid05 g USING (idx) LEFT JOIN truth05 t ON t.aphia = o.aphia AND t.idx = o.idx GROUP BY 1),
+  k AS (SELECT aphia, sum(truth_km2) AS range_km2 FROM tp GROUP BY 1)
+  SELECT x.aphia, x.source, t.sp_cat, k.range_km2, x.src_km2, x.hit_km2, x.n_agree, x.n_missed, x.n_added,
+         (s.has_occ AND (s.has_am_list OR s.has_fb_list) AND s.has_worms) AS all_three
+  FROM x JOIN k USING (aphia) JOIN tsrc s USING (aphia) JOIN taxa t USING (aphia)
+  WHERE s.has_truth AND k.range_km2 > 0
+    AND CASE WHEN x.source IN ('records', 'records_cells', 'background', 'mask') THEN s.has_occ
+             WHEN x.source = 'fao_list' THEN (s.has_am_list OR s.has_fb_list)
+             WHEN x.source IN ('worms', 'worms_polygons') THEN s.has_worms
+             ELSE (s.has_am_list OR s.has_fb_list) AND s.has_worms END") |>
+  mutate(source   = factor(CONG[source], CONG),
+         overlap  = pmin(1, hit_km2 / range_km2), missed = 1 - overlap, add_km2 = pmax(0, src_km2 - hit_km2),
+         added_of_source = ifelse(src_km2 > 0, add_km2 / src_km2, NA_real_), added_x_range = add_km2 / range_km2,
+         # the three parts as shares of the combined footprint (the range and the source together): they sum to 1
+         u_agree  = hit_km2 / (range_km2 + add_km2), u_missed = (range_km2 - hit_km2) / (range_km2 + add_km2), u_added = add_km2 / (range_km2 + add_km2),
+         n_all    = n_agree + n_missed + n_added, p_agree = n_agree / n_all, p_missed = n_missed / n_all, p_added = n_added / n_all)
+qs <- \(x, p) unname(quantile(x, p, na.rm = TRUE))
+cong_sum <- \(d) d |> summarise(
+  taxa = n(),
+  overlap_med = median(overlap), overlap_q1 = qs(overlap, 0.25), overlap_q3 = qs(overlap, 0.75),
+  missed_med = median(missed), missed_q1 = qs(missed, 0.25), missed_q3 = qs(missed, 0.75),
+  added_of_source_med = median(added_of_source, na.rm = TRUE), added_of_source_q1 = qs(added_of_source, 0.25), added_of_source_q3 = qs(added_of_source, 0.75),
+  added_x_range_med = median(added_x_range), added_x_range_q1 = qs(added_x_range, 0.25), added_x_range_q3 = qs(added_x_range, 0.75),
+  pooled_overlap = sum(hit_km2) / sum(range_km2), pooled_missed = 1 - sum(hit_km2) / sum(range_km2),
+  pooled_added_of_source = sum(add_km2) / sum(src_km2), pooled_added_x_range = sum(add_km2) / sum(range_km2),
+  union_agree = mean(u_agree), union_missed = mean(u_missed), union_added = mean(u_added),
+  pieces_agree = mean(n_agree), pieces_missed = mean(n_missed), pieces_added = mean(n_added),
+  pieces_overlap = sum(n_agree) / sum(n_agree + n_missed), pieces_missed_share = sum(n_missed) / sum(n_agree + n_missed),
+  pieces_added_of_source = sum(n_added) / sum(n_agree + n_added),
+  pieces_union_agree = mean(p_agree), pieces_union_missed = mean(p_missed), pieces_union_added = mean(p_added), .groups = "drop")
+SET3 <- "taxa with all three sources"; SETO <- "each source's own taxa"
+cong_tbl <- bind_rows(
+  cong |> filter(all_three) |> group_by(taxa_set = SET3, component = "all", source) |> cong_sum(),
+  cong |> filter(all_three) |> group_by(taxa_set = SET3, component = sp_cat, source) |> cong_sum(),
+  cong |> group_by(taxa_set = SETO, component = "all", source) |> cong_sum(),
+  cong |> group_by(taxa_set = SETO, component = sp_cat, source) |> cong_sum()) |>
+  filter(taxa >= 20 | component == "all")
+write_csv(cong_tbl |> mutate(across(where(is.double), \(x) signif(x, 4))), glue("{dir_out}/range_evidence_congruence.csv"))
+c3    <- cong_tbl |> filter(taxa_set == SET3)
+n_c3  <- c3$taxa[c3$component == "all"][1]
+iqr   <- \(m, a, b, f = \(x) percent(x, 1)) glue("{f(m)} ({f(a)} to {f(b)})")
+c3 |> filter(component == "all") |>
+  transmute(source, overlap = iqr(overlap_med, overlap_q1, overlap_q3), missed = iqr(missed_med, missed_q1, missed_q3),
+            `added, share of the source` = iqr(added_of_source_med, added_of_source_q1, added_of_source_q3),
+            `added, x the range area` = iqr(added_x_range_med, added_x_range_q1, added_x_range_q3, \(x) format(signif(x, 2), big.mark = ",", trim = TRUE)),
+            `pooled overlap` = percent(pooled_overlap, 1), `pooled added, x range` = round(pooled_added_x_range, 1)) |>
+  kable(align = "lrrrrrr", caption = glue("By area: each source against the IUCN range, median over taxa with quartiles in brackets, for the {comma(n_c3)} taxa that have a range, records, an FAO list and a WoRMS place. Pooled = all taxa's areas summed first, so wide-ranging taxa weigh more."))
+c3 |> filter(component == "all", !is.na(pieces_agree)) |>
+  transmute(source, `in-range pieces named` = percent(pieces_overlap, 1), `in-range pieces missed` = percent(pieces_missed_share, 1),
+            `named pieces outside the range` = percent(pieces_added_of_source, 1),
+            `pieces per taxon: agree` = round(pieces_agree, 1), missed = round(pieces_missed, 1), added = round(pieces_added, 1)) |>
+  kable(align = "lrrrrrr", caption = "By pieces, the same taxa: share of the in-range pieces a source names and misses, share of the pieces it names that are outside the range, and the mean number of pieces per taxon in each part.")
+```
+
+```{r}
+#| label: fig-congruence
+#| fig-cap: "The three parts of each source's congruence with the IUCN range, as shares of the range and the source taken together (mean over taxa, so each bar sums to 100 %). Left: by area. Right: by counting pieces; the two sources kept at their own grain have no piece count. Taxa with a range, records, an FAO list and a WoRMS place."
+#| fig-width: 10
+#| fig-height: 4.4
+
+# agrees / missed / added: categorical slots 1 to 3 of the dataviz palette (validated for all pairs on a light surface)
+PART_COL <- c(agrees = "#257de0", missed = "#f47230", added = "#00b894")
+PART_LAB <- c(agrees = "agrees: in the range and in the source", missed = "missed: in the range, not in the source", added = "added: in the source, not in the range")
+part_long <- \(d, pre) d |> select(component, source, taxa, agrees = all_of(paste0(pre, "agree")), missed = all_of(paste0(pre, "missed")), added = all_of(paste0(pre, "added"))) |>
+  pivot_longer(c(agrees, missed, added), names_to = "part", values_to = "share") |> mutate(part = factor(part, names(PART_COL)))
+part_bar <- \(d, min_lab = 0.065) ggplot(d, aes(share, source, fill = part)) +
+  geom_col(position = position_stack(reverse = TRUE), width = 0.72, colour = "white", linewidth = 0.6) +
+  geom_text(aes(label = ifelse(share >= min_lab, percent(share, 1), "")), position = position_stack(vjust = 0.5, reverse = TRUE), size = 2.9, colour = "#191919") +
+  scale_fill_manual(values = PART_COL, labels = PART_LAB, name = NULL) + scale_y_discrete(limits = rev) +
+  scale_x_continuous(labels = \(x) ifelse(x == 1, "", percent(x)), expand = c(0, 0), breaks = c(0, 0.5, 1)) + labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "top", legend.justification = "left", panel.grid.major.y = element_blank(), panel.grid.minor = element_blank(),
+                                        strip.text = element_text(face = "bold", hjust = 0), panel.spacing.x = unit(1.2, "lines"))
+bind_rows(part_long(c3 |> filter(component == "all"), "union_") |> mutate(measure = "by area: share of the range and the source together"),
+          part_long(c3 |> filter(component == "all", !is.na(pieces_union_agree)), "pieces_union_") |> mutate(measure = "by pieces: share of the pieces either one names")) |>
+  part_bar() + facet_wrap(~measure, nrow = 1)
+```
+
+```{r}
+#| label: fig-congruence-component
+#| fig-cap: "The same three parts by pieces, by component (taxa in brackets; components with at least 20 taxa that have all three sources)."
+#| fig-width: 11
+#| fig-height: 3.9
+
+part_long(c3 |> filter(component %in% cats[1:5], !is.na(pieces_union_agree)), "pieces_union_") |>
+  mutate(lab = glue("{str_replace(component, '_', ' ')} ({comma(taxa)})"), lab = factor(lab, unique(lab[order(match(component, cats))]))) |>
+  part_bar(min_lab = 0.13) + facet_wrap(~lab, nrow = 1)
+```
+
+```{r}
+#| label: fig-congruence-taxa
+#| fig-cap: "Every taxon by what a source misses (x, share of the range area) and what it adds (y, share of the source's own area), one panel per source. Colour is the number of taxa in the bin (log scale); the cross is the median. Top left is a source that reaches the whole range and adds a great deal; bottom right would be one that adds little and misses most."
+#| fig-width: 9
+#| fig-height: 8.6
+
+cong_p <- cong |> filter(all_three, !is.na(added_of_source))
+ggplot(cong_p, aes(missed, added_of_source)) + geom_bin2d(bins = 24) +
+  geom_point(data = cong_p |> group_by(source) |> summarise(missed = median(missed), added_of_source = median(added_of_source)),
+             shape = 3, size = 3, stroke = 0.9, colour = "#191919") +
+  facet_wrap(~source, ncol = 3, labeller = label_wrap_gen(34)) +
+  scale_fill_gradient(low = "#dbe9fa", high = "#0b3c7a", trans = "log10", name = "taxa") +
+  scale_x_continuous(labels = percent, breaks = c(0, 0.5, 1)) + scale_y_continuous(labels = percent, breaks = c(0, 0.5, 1)) + coord_equal() +
+  labs(x = "missed: share of the range the source does not cover", y = "added: share of the source outside the range") +
+  theme_minimal(base_size = 10) + theme(panel.grid.minor = element_blank(), strip.text = element_text(face = "bold", hjust = 0, size = 8.5))
+```
+
+```{r}
+#| label: congruence-component
+
+c3 |> filter(component != "all") |> arrange(match(component, cats), source) |>
+  transmute(component = str_replace(component, "_", " "), source, taxa, overlap = iqr(overlap_med, overlap_q1, overlap_q3), missed = percent(missed_med, 1),
+            `added, share of the source` = iqr(added_of_source_med, added_of_source_q1, added_of_source_q3),
+            `added, x the range area` = format(signif(added_x_range_med, 2), trim = TRUE),
+            `in-range pieces named` = ifelse(is.na(pieces_overlap), "", percent(pieces_overlap, 1)),
+            `named pieces outside the range` = ifelse(is.na(pieces_added_of_source), "", percent(pieces_added_of_source, 1))) |>
+  kable(align = "llrrrrrrr", caption = "The three parts by component (taxa with all three sources; medians by area with quartiles in brackets, piece shares pooled over taxa). The same table for each source's own taxa, and every quartile, is in `data/explore/range_evidence_congruence.csv`.")
+cg <- \(s, col, comp = "all", set = SET3) { x <- cong_tbl[cong_tbl$taxa_set == set & cong_tbl$component == comp & cong_tbl$source == CONG[[s]], ]; x[[col]] }
+pc <- \(x, a = 1) percent(x, a)   # inline helper
+```
+
+What each source gets right, misses and adds (the `r comma(n_c3)` taxa with all three sources):
+
+- **Records.** The pieces that hold a record cover a median `r pc(cg("records", "overlap_med"))` of the range area and name
+  `r pc(cg("records", "pieces_overlap"))` of the in-range pieces, so they miss `r pc(cg("records", "pieces_missed_share"))`
+  of the pieces a species lives in (`r round(cg("records", "pieces_missed"), 1)` per taxon), which hold a median
+  `r pc(cg("records", "missed_med"))` of the range area. `r pc(cg("records", "pieces_added_of_source"))` of the pieces with a record are outside the range
+  (`r round(cg("records", "pieces_added"), 1)` per taxon). At cell grain the records occupy a median
+  `r pc(cg("records_cells", "overlap_med"))` of the range, which is sampling and not error, and
+  `r pc(cg("records_cells", "added_of_source_med"))` of the area of the cells that hold a record lies outside the range.
+- **The FAO-area list** misses the least of the single sources (`r pc(cg("fao_list", "pieces_missed_share"))` of in-range
+  pieces, holding `r pc(cg("fao_list", "pooled_missed"))` of the pooled range area) and adds the most:
+  `r pc(cg("fao_list", "pieces_added_of_source"))` of the pieces it names are outside the range
+  (`r round(cg("fao_list", "pieces_added"), 1)` per taxon against `r round(cg("fao_list", "pieces_agree"), 1)` that agree),
+  an area `r round(cg("fao_list", "added_x_range_med"), 0)` times the range.
+- **WoRMS documented places** both miss and add. As polygons they cover a median
+  `r pc(cg("worms_polygons", "overlap_med"))` of the range (quartiles `r pc(cg("worms_polygons", "overlap_q1"))` to
+  `r pc(cg("worms_polygons", "overlap_q3"))`: complete for some taxa, a single country's waters for others), and
+  `r pc(cg("worms_polygons", "added_of_source_med"))` of their own area is outside the range. Widened to pieces they name
+  `r pc(cg("worms", "pieces_overlap"))` of the in-range pieces, miss `r pc(cg("worms", "pieces_missed_share"))`, and
+  `r pc(cg("worms", "pieces_added_of_source"))` of the pieces they name are outside the range.
+- **The two lists together.** Pieces both name keep the misses of WoRMS (`r pc(cg("lists_both", "pieces_missed_share"))`
+  of in-range pieces) and still have `r pc(cg("lists_both", "pieces_added_of_source"))` of their pieces outside the range.
+  Pieces either names miss `r pc(cg("lists_either", "pieces_missed_share"))` and add
+  `r pc(cg("lists_either", "pieces_added_of_source"))`: WoRMS adds little that the FAO list lacks, in range or out.
+- **The proposed background** names `r pc(cg("background", "pieces_overlap"))` of the in-range pieces (a median
+  `r pc(cg("background", "overlap_med"))` of the range area, `r pc(cg("background", "pooled_overlap"))` pooled) and has the
+  smallest share of wrong pieces of any row: `r pc(cg("background", "pieces_added_of_source"))` of its pieces are outside the range
+  (`r round(cg("background", "pieces_added"), 1)` per taxon).
+- **The proposed mask** names `r pc(cg("mask", "pieces_overlap"))` of the in-range pieces and
+  `r pc(cg("mask", "pooled_overlap"))` of the pooled range area. The price is in what it adds:
+  `r pc(cg("mask", "pieces_added_of_source"))` of its pieces are outside the range
+  (`r round(cg("mask", "pieces_added"), 1)` per taxon), close to the FAO list's
+  `r pc(cg("fao_list", "pieces_added_of_source"))`. The mask buys back the missed pieces of the background with pieces the
+  list vouches for, and inherits the list's excess where those pieces touch a record piece.
+- **Medians flatter every source.** Pooled over taxa, the record pieces cover `r pc(cg("records", "pooled_overlap"))` of
+  the range area and the WoRMS pieces `r pc(cg("worms", "pooled_overlap"))`, against medians of
+  `r pc(cg("records", "overlap_med"))` and `r pc(cg("worms", "overlap_med"))`: what is missed sits in the wide-ranging taxa.
+- **By component.** Marine mammals have oceanic ranges, so the same pieces add far less area
+  (`r round(cg("fao_list", "added_x_range_med", "mammal"), 1)` times the range for the FAO list, against
+  `r round(cg("fao_list", "added_x_range_med", "fish"), 0)` for fish). The background misses
+  `r pc(cg("background", "pieces_missed_share", "invertebrate"))` of in-range pieces for invertebrates,
+  `r pc(cg("background", "pieces_missed_share", "primary_producer"))` for primary producers and
+  `r pc(cg("background", "pieces_missed_share", "coral"))` for corals, against
+  `r pc(cg("background", "pieces_missed_share", "fish"))` for fish and
+  `r pc(cg("background", "pieces_missed_share", "mammal"))` for mammals. For the
+  `r cg("fao_list", "taxa", "primary_producer")` primary producers with all three sources the
+  order of the lists reverses: the FAO list covers a median `r pc(cg("fao_list", "overlap_med", "primary_producer"))` of the
+  range and the WoRMS polygons `r pc(cg("worms_polygons", "overlap_med", "primary_producer"))`.
+
 ## When the sources disagree
 
 ### Which sources name a piece
@@ -1112,66 +1315,189 @@ if (file_exists(f_gpkg)) {
 
 ## Species examples
 
-Each map shows the pieces of one species by tier, the IUCN range where there is one (hatched in black dots), the record
-cells (white points) and, where OBIS has published a model, the model's P10 footprint outlined in red. Grey pieces are
-ones no source names.
+One figure per species, six panels on the same extent: the IUCN range, then each source's footprint coloured only by
+its relation to that range. Blue is where the two agree, orange is range the source misses, green is what the source
+adds outside the range. Each panel's subtitle gives the three parts by area and, for a source read in pieces, the piece
+counts. The background and mask panels are the rule as it would draw them with no expert range (for a species that has
+one, the expert tier adds the range's own pieces). A cell is drawn as range when the range touches it; the percentages
+weight each cell by the share the range covers. A species with no IUCN range is drawn in grey: there is nothing to
+agree with. The published OBIS model footprints, drawn on these maps in the first version, are left to the section above.
 
 ```{r}
-#| label: fig-examples
-#| fig-cap: "Tiers, range, records and the published OBIS footprint for eight species: six with an IUCN range and two of the gap-fill kind without one."
-#| fig-width: 11
-#| fig-height: 13.5
+#| label: examples-fns
 #| message: false
 #| warning: false
 
-TIER_COL <- c(expert = "#1b7837", records = "#5aae61", adjacent = "#d9f0d3", stray_record = "#e08214", list_only = "#fee0b6", none = "grey93")
-plot_ex <- function(id, nm) {
-  tr  <- dbGetQuery(con, glue("SELECT piece, tier FROM sp_piece WHERE aphia = {id}"))
-  g   <- grid05 |> left_join(tr, by = "piece") |> mutate(tier = factor(coalesce(tier, "none"), names(TIER_COL)))
-  rng <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM truth05 t JOIN grid05 g USING (idx) WHERE t.aphia = {id} AND t.n05 >= 20"))
-  oc  <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM occ05 o JOIN grid05 g USING (idx) WHERE o.aphia = {id}"))
-  ft  <- dbGetQuery(con, glue("SELECT g.lon, g.lat FROM ob05 o JOIN ob_thr th USING (aphia) JOIN grid05 g USING (idx) WHERE o.aphia = {id} AND o.val >= th.p10"))
-  sp  <- dbGetQuery(con, glue("SELECT species, sp_cat FROM taxa WHERE aphia = {id}"))
-  p <- ggplot() + geom_tile(data = g, aes(lon, lat, fill = tier), show.legend = TRUE) + geom_sf(data = land, fill = "grey70", colour = NA)
-  if (nrow(ft))  p <- p + geom_tile(data = ft, aes(lon, lat), fill = "#d7191c", alpha = 0.45)
-  if (nrow(rng)) p <- p + geom_point(data = rng[seq(1, nrow(rng), by = max(1, nrow(rng) %/% 6000)), ], aes(lon, lat), size = 0.05, colour = "black", alpha = 0.6)
-  if (nrow(oc))  p <- p + geom_point(data = oc, aes(lon, lat), size = 0.25, colour = "white", stroke = 0.1, shape = 21, fill = "white")
-  p + scale_fill_manual(values = TIER_COL, drop = FALSE, name = NULL) + coord_sf(expand = FALSE) +
-    labs(x = NULL, y = NULL, title = glue("{nm} ({sp$species}; {sp$sp_cat})"),
-         subtitle = glue("{sum(tr$tier %in% c('expert', 'records'))} background pieces, {sum(tr$tier %in% c('expert', 'records', 'adjacent'))} mask pieces, ",
-                         "{sum(tr$tier == 'stray_record')} stray-record, {sum(tr$tier == 'list_only')} list-only{if (nrow(rng)) '' else '; no IUCN range'}{if (nrow(ft)) '' else '; no published OBIS model read'}")) +
-    theme_minimal(base_size = 9) + theme(plot.title = element_text(size = 10, face = "bold"), plot.subtitle = element_text(size = 8))
+# the species drawn: the eight above, Atlantic cod (OBIS's example of misassigned eDNA records) and the eelgrass under the
+# AphiaID that carries its IUCN range (no FAO-area list, no WoRMS place)
+EX_MAP  <- c(EX, `Atlantic cod` = 126436, eelgrass = 495077)
+REL_COL <- c(PART_COL, alone = "#7d8794")
+REL_LAB <- c(PART_LAB, alone = "source footprint (no IUCN range to compare)")
+EX_SRC  <- c(range = "IUCN range (the reference)", records = "Records: pieces that hold one (points: record cells)", fao = "FAO-area list",
+             worms = "WoRMS documented places", background = "Proposed background", mask = "Proposed mask")
+coast <- tryCatch(ne_coastline(scale = "medium", returnclass = "sf"), error = \(e) st_cast(st_union(land), "MULTILINESTRING"))
+# one species: every 0.5-degree cell with the share of it the range covers and a flag per source
+ex_data <- function(id) {
+  rng <- dbGetQuery(con, glue("SELECT idx, least(1, n05 / 100.0) AS frac FROM truth05 WHERE aphia = {id}"))
+  pcs <- dbGetQuery(con, glue("
+    SELECT piece, truth, occ AS records, (am OR fb) AS fao, occ_ok AS background, (occ_ok OR (adj_ok AND (listed OR occ))) AS mask FROM tp WHERE aphia = {id}"))
+  wp  <- dbGetQuery(con, glue("SELECT DISTINCT m.idx FROM worms_sp ws JOIN mrgid_idx m USING (mrgid) WHERE ws.aphia = {id} AND ws.status NOT IN ({status_sql})"))$idx
+  oc  <- dbGetQuery(con, glue("SELECT g.lon, g.lat, coalesce(t.n05, 0) > 0 AS in_range FROM occ05 o JOIN grid05 g USING (idx) LEFT JOIN truth05 t ON t.aphia = o.aphia AND t.idx = o.idx WHERE o.aphia = {id}"))
+  g   <- grid05 |> select(idx, lon, lat, area_km2, piece) |> left_join(rng, by = "idx") |> left_join(pcs |> select(-truth), by = "piece") |>
+    mutate(frac = coalesce(frac, 0), range = frac > 0, worms = idx %in% wp, across(c(records, fao, background, mask), \(x) coalesce(x, FALSE)))
+  list(g = g, pcs = pcs, oc = oc, has_range = nrow(rng) > 0)
 }
-ex_ok <- EX[EX %in% dbGetQuery(con, "SELECT DISTINCT aphia FROM sp_piece")$aphia]
-wrap_plots(imap(ex_ok, \(id, nm) plot_ex(id, nm)), ncol = 2, guides = "collect") & theme(legend.position = "bottom")
+# the three parts of one source for one species: by area and, for a source read in pieces, by counting pieces
+ex_parts <- function(d, s) {
+  g  <- d$g; rk <- sum(g$area_km2 * g$frac); src <- sum(g$area_km2[g[[s]]]); hit <- sum((g$area_km2 * g$frac)[g[[s]]])
+  np <- \(k) if (s %in% names(d$pcs)) sum(k) else NA_integer_
+  tibble(source = s, range_km2 = rk, source_km2 = src, overlap = hit / rk, missed = 1 - hit / rk, added_of_source = (src - hit) / src, added_x_range = (src - hit) / rk,
+         pieces_agree = np(d$pcs[[s]] & d$pcs$truth), pieces_missed = np(!d$pcs[[s]] & d$pcs$truth), pieces_added = np(d$pcs[[s]] & !d$pcs$truth))
+}
+# the same extent for every panel of a species: everything any panel draws
+ex_extent <- function(g) {
+  k <- g$range | g$records | g$fao | g$worms | g$mask
+  x <- range(g$lon[k]); y <- range(g$lat[k])
+  list(x = if (diff(x) > 300) c(-180, 180) else c(max(-180, x[1] - 3), min(180, x[2] + 3)), y = c(max(-90, y[1] - 3), min(90, y[2] + 3)))
+}
+ex_panel <- function(d, s, ext) {
+  g <- d$g; in_s <- g[[s]]
+  # an absent source draws nothing: a species with no list has not been "missed" by it
+  cls <- if (!any(in_s)) NA_character_ else if (!d$has_range) ifelse(in_s, "alone", NA) else if (s == "range") ifelse(g$range, "agrees", NA) else
+    case_when(in_s & g$range ~ "agrees", g$range ~ "missed", in_s ~ "added")
+  lv  <- if (d$has_range) names(PART_COL) else "alone"
+  gg  <- g |> mutate(cls = factor(cls, lv)) |> filter(!is.na(cls))
+  sub <- if (!any(in_s)) { if (s == "range") "the species has no IUCN range" else "the species has none" }
+    else if (!d$has_range) glue("{comma(sum(g$area_km2[in_s]) / 1e6, 0.1)} M km2 of ocean")
+    else if (s == "range") glue("{comma(sum(g$area_km2 * g$frac) / 1e6, 0.01)} M km2 of ocean, in {sum(d$pcs$truth)} pieces")
+    else {
+      p <- ex_parts(d, s)
+      paste0(glue("covers {percent(p$overlap, 1)} of the range, misses {percent(p$missed, 1)}"), "\n",
+             glue("adds {if (p$added_x_range < 0.095) percent(p$added_x_range, 1) else paste0(signif(p$added_x_range, 2), ' x')} the range area ({percent(p$added_of_source, 1)} of its own area)"),
+             if (is.na(p$pieces_agree)) "" else paste0("\n", glue("pieces: {p$pieces_agree} agree, {p$pieces_missed} missed, {p$pieces_added} added")))
+    }
+  p <- ggplot() + geom_sf(data = land, fill = "#ececec", colour = NA) +
+    geom_tile(data = gg, aes(lon, lat, fill = cls), width = 0.52, height = 0.52, show.legend = TRUE) +   # a hair over the cell, so no seams show
+    geom_sf(data = coast, colour = "#8c8c8c", linewidth = 0.12)
+  if (s == "records" && nrow(d$oc)) p <- p + geom_point(data = d$oc, aes(lon, lat), size = 0.3, colour = "#191919", alpha = 0.8, stroke = 0)
+  p + scale_fill_manual(values = REL_COL[lv], labels = REL_LAB[lv], drop = FALSE, name = NULL) +
+    coord_sf(xlim = ext$x, ylim = ext$y, expand = FALSE) + labs(x = NULL, y = NULL, title = EX_SRC[[s]], subtitle = sub) +
+    theme_minimal(base_size = 9) +
+    theme(plot.title = element_text(size = 9.5, face = "bold"), plot.subtitle = element_text(size = 8.2, colour = "#555555", lineheight = 1.05),
+          axis.text = element_text(size = 6.5, colour = "#8a8a8a"), panel.grid = element_line(colour = "#f0f0f0", linewidth = 0.2),
+          panel.border = element_rect(fill = NA, colour = "#d0d0d0", linewidth = 0.3))
+}
+ex_plot <- function(d) {
+  ext <- ex_extent(d$g)
+  wrap_plots(map(names(EX_SRC), \(s) ex_panel(d, s, ext)), ncol = 3, guides = "collect") &
+    theme(legend.position = "bottom", legend.key.size = unit(0.35, "cm"), legend.text = element_text(size = 8.5))
+}
+# figure height of a 12 inch wide, 3 x 2 layout, from the map's own aspect
+ex_height <- function(d) {
+  ext <- ex_extent(d$g)
+  h   <- 3.6 * diff(ext$y) / (diff(ext$x) * cos(mean(ext$y) * pi / 180))
+  round(2 * (min(4.2, max(0.8, h)) + 1.0) + 0.6, 1)
+}
+ex_ok <- EX_MAP[EX_MAP %in% dbGetQuery(con, "SELECT DISTINCT aphia FROM tp")$aphia]
+ex_d  <- map(ex_ok, ex_data)
+ex_sp <- dbGetQuery(con, glue("SELECT aphia, species, sp_cat FROM taxa WHERE aphia IN ({paste(ex_ok, collapse = ', ')})"))
+ex_tb <- imap_dfr(ex_d, \(d, nm) if (d$has_range) map_dfr(setdiff(names(EX_SRC), "range"), \(s) if (any(d$g[[s]])) ex_parts(d, s)) |>
+                    mutate(species = nm, record_cells = nrow(d$oc), record_cells_outside = sum(!d$oc$in_range), .before = 1))
 ```
 
-What the examples show:
+```{r}
+#| label: examples-notes
 
-- **Walrus.** SeaLifeBase, and AquaMaps after it, list FAO areas 31, 34 and 41 (the tropical and South Atlantic) as native
-  for the walrus. One record cell in the Gulf of Mexico (0.3 % of its records) is therefore "backed by the list" and enters
-  the background, and the listed pieces next to it enter the mask. The expert range governs this species in the merge, so
-  nothing reaches a score, but it is the failure the rule has left: a wrong list that a stray record happens to confirm.
-- **Kemp's ridley, American lobster, goliath grouper.** Records far from the range (the Indian Ocean, the western and
-  eastern Pacific, the Mediterranean for the lobster) are left out of both the background and the mask (orange): the FAO
-  list does not name those pieces and each holds under 3.3 % of the species' records.
-- **Staghorn coral.** A Caribbean species whose FAO list includes area 51, where 1.8 % of its records sit (misidentified
-  Indo-Pacific *Acropora*): the same failure as the walrus, a wrong list entry confirmed by wrong records. The expert range
-  overrides it here; for a species without one it would stay, which is the case for expert review per species.
-- **Eyed flounder and blue crab** (no IUCN range). The published OBIS models predict suitable habitat through the Indo-Pacific
-  and East Asia (red); the mask keeps the Atlantic and eastern Pacific pieces. The blue crab's introduced Mediterranean
-  range stays in because records support it.
+exv <- \(nm, s, col) { x <- ex_tb[ex_tb$species == nm & ex_tb$source == s, ]; if (nrow(x)) x[[col]][1] else NA }
+exc <- \(nm, col = "record_cells_outside") ex_tb[[col]][ex_tb$species == nm][1]
+exn <- \(nm, tier) dbGetQuery(con, glue("SELECT count(*) AS n FROM sp_piece WHERE aphia = {EX_MAP[[nm]]} AND tier = '{tier}'"))$n
+# what each figure shows, written under it
+EX_NOTE <- list(
+  walrus = glue(
+    "SeaLifeBase, and AquaMaps after it, list FAO areas 31, 34 and 41 (the tropical and South Atlantic) as native for the walrus, so the FAO panel ",
+    "adds {exv('walrus', 'fao', 'pieces_added')} pieces to the {exv('walrus', 'fao', 'pieces_agree')} that agree. {comma(exc('walrus'))} of the ",
+    "{comma(exc('walrus', 'record_cells'))} record cells are outside the range, and one in the Gulf of Mexico is \"backed by the list\": it enters the ",
+    "background, and the listed pieces beside it enter the mask. The WoRMS places miss {percent(exv('walrus', 'worms', 'missed'), 1)} of the range, on ",
+    "the Pacific side. The expert range governs this species in the merge, so nothing reaches a score, but it is the failure the rule has left: ",
+    "a wrong list that a stray record happens to confirm."),
+  `Kemp's ridley` = glue(
+    "Records put the species in {exv(\"Kemp's ridley\", 'records', 'pieces_added')} pieces outside the range, the FAO list in ",
+    "{exv(\"Kemp's ridley\", 'fao', 'pieces_added')}. The background keeps {exv(\"Kemp's ridley\", 'background', 'pieces_added')} of them and ",
+    "misses {percent(exv(\"Kemp's ridley\", 'background', 'missed'), 1)} of the range area; the mask recovers that and adds ",
+    "{exv(\"Kemp's ridley\", 'mask', 'pieces_added')}."),
+  `goliath grouper` = glue(
+    "A coastal range of {exv('goliath grouper', 'fao', 'pieces_agree') + exv('goliath grouper', 'fao', 'pieces_missed')} pieces. Records reach the ",
+    "Indian Ocean and the western Pacific ({exv('goliath grouper', 'records', 'pieces_added')} pieces outside the range); the background drops all but ",
+    "{exv('goliath grouper', 'background', 'pieces_added')} of them. The WoRMS places cover {percent(exv('goliath grouper', 'worms', 'overlap'), 1)} ",
+    "of the range: the Gulf of Mexico and the Caribbean, nothing of Brazil or West Africa. The mask's ",
+    "{exv('goliath grouper', 'mask', 'pieces_added')} added pieces are FAO-listed pieces that touch a record piece, the eastern Pacific among them."),
+  `American lobster` = glue(
+    "A range of {exv('American lobster', 'fao', 'pieces_agree') + exv('American lobster', 'fao', 'pieces_missed')} pieces on the north-west Atlantic shelf. ",
+    "Records add {exv('American lobster', 'records', 'pieces_added')} pieces (Europe, the Mediterranean, the Caribbean, the South Atlantic, South-East Asia) and the ",
+    "background keeps {exv('American lobster', 'background', 'pieces_added')}. The WoRMS places cover the whole range and add ",
+    "{signif(exv('American lobster', 'worms', 'added_x_range'), 2)} times its area, including European and Japanese waters."),
+  `staghorn coral` = glue(
+    "A Caribbean species. Its FAO list includes area 51 (the western Indian Ocean), where a small share of its records sit (misidentified Indo-Pacific ",
+    "*Acropora*), so a wrong list entry is confirmed by wrong records. The background adds {exv('staghorn coral', 'background', 'pieces_added')} piece ",
+    "outside the range and the mask {exv('staghorn coral', 'mask', 'pieces_added')}. The in-range piece every source misses holds almost none of the range area. The expert range ",
+    "overrides all of it here; for a species without one it would stay, which is the case for expert review per species."),
+  `yellowfin tuna` = glue(
+    "The opposite case: an oceanic range of {comma(exv('yellowfin tuna', 'fao', 'range_km2') / 1e6, 1)} M km2. Records and the FAO list each cover ",
+    "nearly all of it and add little ({signif(exv('yellowfin tuna', 'records', 'added_x_range'), 2)} and ",
+    "{signif(exv('yellowfin tuna', 'fao', 'added_x_range'), 2)} times the range). The WoRMS places cover ",
+    "{percent(exv('yellowfin tuna', 'worms', 'overlap'), 1)}: a list of coasts for a fish of the open ocean."),
+  `eyed flounder` = glue(
+    "No IUCN range, so the panels show the footprints alone. The background is the western Atlantic pieces the records and the list share. ",
+    "{exn('eyed flounder', 'stray_record')} record pieces are left out as stray (the Indian Ocean among them), and so is the western central Pacific, ",
+    "which the FAO list names and no record supports."),
+  `blue crab` = glue(
+    "No IUCN range. The introduced Mediterranean population stays in the background because records support it there, while ",
+    "{exn('blue crab', 'stray_record')} record pieces elsewhere are left out as stray."),
+  `Atlantic cod` = glue(
+    "The example OBIS gave of eDNA records assigned to the wrong ocean (`explore_occurrence_qc.qmd`); it has no IUCN range in these tables. Records ",
+    "fall in {exn('Atlantic cod', 'stray_record')} pieces that its FAO list does not name and that each hold under 3.3 % of its record cells: the Pacific, the ",
+    "Indian Ocean, the Southern Ocean, the Mediterranean and West Africa. All of them are left out of the background and the mask, before any ",
+    "record-level filter is applied."),
+  eelgrass = glue(
+    "A seagrass with no FAO-area list and no WoRMS place, so its areas rest on records alone. Records reach ",
+    "{exv('eelgrass', 'records', 'pieces_agree')} of the range's {exv('eelgrass', 'records', 'pieces_agree') + exv('eelgrass', 'records', 'pieces_missed')} ",
+    "pieces; the background misses {percent(exv('eelgrass', 'background', 'missed'), 1)} of the range area and the mask ",
+    "{percent(exv('eelgrass', 'mask', 'missed'), 1)}. Part of that is a name split: these tables hold *Zostera marina* under two AphiaIDs, the range under ",
+    "this one (495077) and most of the records under the other (145795)."))
+```
+
+```{r}
+#| label: examples-maps
+#| results: asis
+#| message: false
+#| warning: false
+
+# one child chunk per species, so each figure takes the height its own extent needs
+for (nm in names(ex_ok)) {
+  id   <- ex_ok[[nm]]; sp <- ex_sp[ex_sp$aphia == id, ]
+  slug <- str_replace_all(str_to_lower(nm), "[^a-z]+", "-")
+  cap  <- glue("{str_to_sentence(nm)} ({sp$species}; {str_replace(sp$sp_cat, '_', ' ')}): the IUCN range and each source's footprint, coloured by its relation to the range.")
+  cat(knitr::knit_child(quiet = TRUE, text = c(
+    glue("### {str_to_sentence(nm)} (*{sp$species}*)"), "",
+    "```{r}", glue("#| label: fig-ex-{slug}"), glue("#| fig-cap: \"{cap}\""), "#| fig-width: 12", glue("#| fig-height: {ex_height(ex_d[[nm]])}"),
+    "#| column: page", "#| echo: false", "#| message: false", "#| warning: false",
+    glue("ex_plot(ex_d[[\"{nm}\"]])"), "```", "", EX_NOTE[[nm]] %||% "", "")), sep = "\n")
+}
+```
 
 ```{r}
 #| label: examples-table
 
+ex_tb |> transmute(species, source = unname(EX_SRC[source]) |> str_remove(" \\(points.*$"), overlap = percent(overlap, 1), missed = percent(missed, 1),
+                   `added, x the range` = format(signif(added_x_range, 2), trim = TRUE), `added, share of the source` = percent(added_of_source, 1),
+                   `pieces agree` = pieces_agree, `pieces missed` = pieces_missed, `pieces added` = pieces_added) |>
+  kable(align = "llrrrrrrr", caption = "The example species that have an IUCN range: each source's three parts, by area and by pieces (blank where the source is not read in pieces).")
 dbGetQuery(con, glue("
-  SELECT t.species, s.piece, s.tier, s.r, s.f, s.w, s.us_poly, s.iucn FROM sp_piece s JOIN taxa t USING (aphia)
-  WHERE s.aphia IN ({paste(ex_ok, collapse = ', ')})")) |>
+  SELECT t.aphia, s.piece, s.tier FROM sp_piece s JOIN taxa t USING (aphia) WHERE s.aphia IN ({paste(ex_ok, collapse = ', ')})")) |>
   left_join(piece |> transmute(piece, fao_name = FAO_NAMES[as.character(fao)]), by = "piece") |>
-  group_by(species, tier = factor(tier, names(TIER_COL))) |>
+  group_by(species = names(ex_ok)[match(aphia, ex_ok)], tier = factor(tier, c("expert", "records", "adjacent", "stray_record", "list_only"))) |>
   summarise(pieces = n(), where = paste(sort(unique(fao_name)), collapse = "; "), .groups = "drop") |>
-  kable(caption = "The example species' pieces by tier, with the FAO areas they sit in.")
+  kable(caption = "The example species' pieces by tier of the proposed rule (the table a run reads, expert tier included), with the FAO areas they sit in.")
 ```
 
 ## Gazetteer and STAC-SDM
