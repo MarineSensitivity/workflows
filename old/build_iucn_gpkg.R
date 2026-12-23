@@ -1,3 +1,6 @@
+# RETIRED 2026-12: replaced by ingest_iucnredlist.org_ranges.qmd. It dropped a group that failed to read without stopping,
+# and the MARINEFISH download was skipped as a duplicate, so v7 to v11 lack a range for about 3,900 fishes.
+# Its output (rng_iucn_all.gpkg) is still what publish_native.qmd reads for the releases built from it.
 # consolidate the raw IUCN shapefiles (12.5GB on Drive) into ONE indexed geopackage on
 # ~/_big, so the ingest reads it fast + locally (no Drive dependency, index hit per id_no).
 # Applies the ingest's exact filter (presence 1:3, marine=true, category in ok set) and keeps

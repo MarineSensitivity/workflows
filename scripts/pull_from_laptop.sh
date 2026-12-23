@@ -4,7 +4,7 @@
 # much of the day, so anything a v10/v11 stage will read is copied while it is reachable.
 # macOS rsync is openrsync: no --info=* flags. Idempotent (rsync -a --partial); re-run to resume.
 #
-#   scripts/pull_from_laptop.sh            # everything in PATHS
+#   scripts/pull_from_laptop.sh            # everything in PATHS (the IUCN downloads have their own: scripts/pull_iucn.sh)
 #   scripts/pull_from_laptop.sh v9/sdm.duckdb raw/oregonstate.edu   # a subset (paths under ~/_big/msens)
 set -uo pipefail
 BIG=~/_big/msens

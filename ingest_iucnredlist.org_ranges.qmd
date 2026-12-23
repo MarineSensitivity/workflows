@@ -1,5 +1,5 @@
 ---
-title: "Ingest IUCN Red List expert ranges → global 0.05° cells"
+title: "Ingest IUCN Red List ranges → checked files per species"
 msens:
   target_name: ingest_rng_iucn
   workflow_type: ingest
@@ -10,30 +10,50 @@ editor_options:
   chunk_output_type: console
 ---
 
-IUCN Red List **expert ranges** for marine taxa onto the **global 0.05° cell grid**
-— the non-bird complement to AquaMaps/BOTW. Source: the 24 marine taxonomic-group
-downloads under `raw/iucnredlist.org/` (corals, fish, sharks, marine mammals,
-turtles, seagrasses, mangroves…).
+IUCN Red List **expert ranges** for marine species other than birds, from the "search results" downloads of
+[iucnredlist.org](https://www.iucnredlist.org): two archives per group, the tables and the polygons and points.
 
-Per species (`id_no`): union its **extant** polygons (`presence ∈ {1,2,3}`),
-capture the **whole range** (no land mask), value = `msens::compute_er_score(
-"IUCN:{category}")` (never hard-coded; CR=50/EN=25/VU=5/NT=2/LC,DD=1). `mdl_key =
-"rng_iucn|{id_no}"`. Species are filtered to IUCN's own **`marine = true`** flag —
-authoritative for non-birds (e.g. it drops freshwater turtles from the TURTLES
-group) — so the plain-`MAMMALS` terrestrial species are excluded too.
+**What this notebook delivers, per species** (`{id}_{key}`, `key` = fingerprint of the source content):
 
-Parallel (mclapply, per group in memory), resumable; `REDO_INGEST=1` rebuilds all.
+| target | what it is | where |
+|:--|:--|:--|
+| range | GeoParquet of the features as IUCN delivered them, with **presence, origin, season** and every other attribute | `store/range/` |
+| pixels | one row per 0.05° cell and code combination, percent covered, `in_mask` | `store/cell/` |
+| runs | the same cells as `from`-`to` runs | `store/run/` |
+| tiles | PMTiles with the codes and labels | `store/pmtiles/` |
+| checks | what was measured on the way | `store/check/` |
+| database | all pixels of the release: `species`, `range_run`, `range_cell`, `species_at(cell)` | `{version}/ranges.duckdb` |
+| species | one row per IUCN taxon: AphiaID and how it was matched, category, assessment, status and reason | `{version}/species.parquet` |
+
+**Rules**
+
+1. **Species**: WoRMS decides what is marine. A species is built when its accepted WoRMS record has `isMarine` true;
+   IUCN's own system flag is reported beside it and never used. Every taxon that is not built is listed with its reason.
+2. **Mask** (the area that constrains a distribution model): presence Extant, Probably Extant or Possibly Extant, any
+   origin and season, polygons only (`msens::iucn_in_mask()`). The other parts are kept and labelled, never masked with.
+3. **Nothing is skipped quietly.** The build reports each species as kept, built or failed, and the gates at the end stop the render.
+4. **Version**: a species is rebuilt only when its polygons or attributes change. A new Red List release costs only what changed in it.
+5. **Not published.** The Red List terms of use (v3, section 4) do not allow the ranges to be reposted. Nothing here is
+   uploaded, and `msens::stac_unlisted()` keeps the dataset out of the catalogs.
+
+The engine is `msens` (`R/ranges.R`, `R/iucn.R`), where each rule and check has a unit test it must fail on.
 
 ## Design
 
 ```{mermaid}
 %%| label: fig-design
-%%| fig-cap: "IUCN expert ranges → whole-range extinction-risk value on the global 0.05° grid"
+%%| fig-cap: "IUCN downloads → checked files per species → one database per release"
 flowchart LR
-  src["rng_iucn_all.gpkg (~/_big)<br/>consolidated + INDEX on id_no<br/>(pre-filtered presence/marine/category)"] --> er["val = compute_er_score('IUCN:cat')<br/>CR50 EN25 VU5 NT2 LC/DD1"]
-  er --> ee["per-species geom (id_no index hit)<br/>→ cells_from_ranges() vs 0.05° cellid COG"]
-  ee --> pq[("dist/dataset=rng_iucn/{id_no}.parquet<br/>(mdl_key, cell_id, val) · V2/zstd")]
-  pq --> mf["hash_parquet → content-addressed manifest"]
+  zip["44 archives<br/>checksums + sizes"] --> ix["ranges_index()<br/>counts + fingerprint"]
+  zip --> tab["assessments, taxonomy,<br/>synonyms, movement"]
+  tab --> wm["iucn_match_worms() → worms_lookup()<br/>→ overrides"]
+  wm --> el{"WoRMS marine?<br/>species level?"}
+  ix --> el
+  el -->|yes| b["ranges_build()<br/>range · cell · run · pmtiles · check"]
+  el -->|no| out["listed with a reason"]
+  b --> g{"gates"}
+  g --> db[("ranges.duckdb<br/>species.parquet")]
+  db -.->|"RANGES_DIST = release"| dist[("dist/dataset=rng_iucn")]
 ```
 
 ## Setup
@@ -42,87 +62,266 @@ flowchart LR
 #| label: setup
 
 librarian::shelf(
-  arrow, DBI, dplyr, duckdb, fs, glue, here, jsonlite, logger, readr, sf, terra,
-  tibble, MarineSensitivity/msens, quiet = T)
-source(here("libs/paths.R"))   # dir_raw, dir_big_v, cellid_tif, ver
-source(here("libs/vars.R"))    # redo_ingest
-options(readr.show_col_types = F)
-sf_use_s2(FALSE)
+  arrow, DBI, dplyr, duckdb, fs, ggplot2, glue, here, logger, purrr, readr, stringr, tibble, tidyr,
+  MarineSensitivity/msens, quiet = T)
+source(here("libs/paths.R"))    # dir_raw, dir_derived, dir_big_v, cellid_tif, ver
+source(here("libs/ranges.R"))   # range_setup(), range_release(), range_gates(), range_dist(): shared by the range ingests
+options(readr.show_col_types = F, scipen = 9)
+stopifnot("this notebook needs msens 0.74.0" = packageVersion("msens") >= "0.74.0")
 
-ds_key    <- "rng_iucn"
-# consolidated, indexed IUCN ranges on ~/_big (built once from the raw group shapefiles by
-# scripts/build_iucn_gpkg.R; already filtered to presence 1:3 / marine=true / category-ok, INDEX
-# on id_no). Reads off Drive and a per-species geometry read is an index hit.
-iucn_gpkg <- glue("{dir_derived}/iucnredlist.org/rng_iucn_all.gpkg")
-dir_dist  <- glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}")
-manifest  <- here("data/manifests/ingest_rng_iucn.json")
-n_workers <- max(1L, parallel::detectCores())
-dir_create(c(dir_dist, path_dir(manifest)))
-stopifnot("run build_cell_grid.qmd first" = file_exists(cellid_tif),
-          "build rng_iucn_all.gpkg first" = file_exists(iucn_gpkg))
-
-if (redo_ingest && dir_exists(dir_dist)) { dir_delete(dir_dist); dir_create(dir_dist) }
+ds_key   <- "rng_iucn"
+dir_iucn <- path_expand(glue("{dir_raw}/iucnredlist.org"))
+# the Red List release: the newest folder named like one (2026-2), or IUCN_RELEASE
+rl_ver   <- Sys.getenv("IUCN_RELEASE", unset = max(path_file(dir_ls(dir_iucn, type = "directory", regexp = "/[0-9]{4}-[0-9]$"))))
+cfg      <- range_setup(ds_key, rl_ver)
+manifest <- here("data/manifests/ingest_rng_iucn.json")
+log_info("Red List {rl_ver}; store {cfg$dir_store}; {cfg$workers} workers")
 ```
 
-## Species → cells (per-species geometry read from the indexed gpkg)
+## The downloads
+
+Every archive is tested against its own checksums and file list before anything reads it. A copy that stopped half way
+has the right name and opens in some tools; it stops here.
 
 ```{r}
-#| label: interpolate
+#| label: archives
 
-# species list from the gpkg attributes (one row per id_no); geometry read on demand below.
-sp_all <- st_read(iucn_gpkg, quiet = TRUE,
-                  query = "SELECT id_no, sci_name, class, category, grp FROM rng_iucn") |>
-  st_drop_geometry() |>
-  distinct(id_no, sci_name, class, category, grp) |>
-  mutate(er_score = compute_er_score(paste0("IUCN:", category)),
-         mdl_key  = mdl_key_raw(ds_key, id_no), group = grp)
-write_csv(sp_all, glue("{dir_dist}/../model_{ds_key}.csv"))
+zips <- dir_ls(glue("{dir_iucn}/{rl_ver}/rng_zip"), glob = "*.zip")
+arch <- map(zips, \(z) unzip_checked(z, glue("{dir_iucn}/{rl_ver}/rng_dir/{path_ext_remove(path_file(z))}"))) |> list_rbind()
+arch <- arch |> mutate(
+  dir  = glue("{dir_iucn}/{rl_ver}/rng_dir/{path_ext_remove(zip)}"),
+  part = if_else(file_exists(path(dir, "spatial_data.gpkg")), "map", if_else(file_exists(path(dir, "taxonomy.csv")), "tables", NA)))
+stopifnot("an archive is neither map nor tables" = !anyNA(arch$part))
 
-done <- as.integer(path_ext_remove(path_file(dir_ls(dir_dist, glob = "*.parquet"))))
-todo <- sp_all |> filter(!id_no %in% done)
-log_info("IUCN: {nrow(sp_all)} marine species, {nrow(todo)} to rasterize ({length(done)} exist)")
+gpkgs <- path(arch$dir[arch$part == "map"], "spatial_data.gpkg")
+idx   <- ranges_index(gpkgs, layer = "exported", id_col = "id_no")
+report_table(arch |> summarise(archives = n(), files = sum(n_files), gb = round(sum(bytes) / 1e9, 1), .by = c(part, status)),
+             caption = glue("Red List {rl_ver}: archives whole and unpacked"))
+```
 
-one <- function(i) {
-  r <- todo[i, ]
-  # per-species read is an id_no index hit. Do NOT st_union here — cells_from_ranges
-  # rasterizes the multiple presence polygons directly (terra unions the touched cells),
-  # and a pre-union costs as much as the rasterize itself on multi-polygon ranges.
-  ply_sp <- st_read(iucn_gpkg, quiet = TRUE,
-                    query = sprintf("SELECT geom FROM rng_iucn WHERE id_no = %d", r$id_no))
-  d <- tryCatch(cells_from_ranges(ply_sp, cellid_tif, value = r$er_score),
-                error = function(e) NULL)
-  if (is.null(d) || nrow(d) == 0) return("empty")
-  msens::write_atlas_parquet(
-    tibble::tibble(mdl_key = r$mdl_key, cell_id = d$cell_id, val = d$val),
-    fs::path(dir_dist, r$id_no, ext = "parquet")); "done"
+## The tables
+
+```{r}
+#| label: tables
+
+rd <- function(f) map(path(arch$dir[arch$part == "tables"], f), \(p) read_csv(p, col_types = cols(.default = "c"))) |> list_rbind() |> distinct()
+# taxa of overlapping groups repeat with the same content; a taxon that differs between files would not collapse here
+tax <- rd("taxonomy.csv") |> transmute(
+  id = as.integer(internalTaxonId), scientific_name = str_squish(scientificName), kingdom = kingdomName, class = className, family = familyName,
+  authority, level = iucn_taxon_level(infraType, infraName, subpopulationName)) |> distinct()
+asm <- rd("assessments.csv") |> transmute(
+  id = as.integer(internalTaxonId), assessment_id = as.integer(assessmentId), category_text = redlistCategory,
+  assessment_date = as.Date(substr(assessmentDate, 1, 10)), year_published = as.integer(yearPublished), trend = populationTrend, systems, scopes) |> distinct()
+mov <- rd("all_other_fields.csv") |> transmute(
+  id = as.integer(internalTaxonId), movement = MovementPatterns.pattern, depth_upper_m = as.numeric(DepthUpper.limit), depth_lower_m = as.numeric(DepthLower.limit)) |> distinct()
+syn <- rd("synonyms.csv") |> filter(is.na(infraType), !is.na(genusName), !is.na(speciesName)) |>
+  transmute(id_no = as.integer(internalTaxonId), name = str_squish(paste(genusName, speciesName))) |> distinct()
+stopifnot(
+  "one row per taxon in the taxonomy"    = !anyDuplicated(tax$id),
+  "one assessment per taxon"             = !anyDuplicated(asm$id),
+  "one row of other fields per taxon"    = !anyDuplicated(mov$id),
+  "every taxon is assessed"              = setequal(tax$id, asm$id),
+  "a mapped species is not in the tables: a tables archive is missing" = all(idx$id %in% tax$id),
+  "no birds: they come from BirdLife"    = !any(toupper(tax$class) == "AVES"))
+
+# overlapping groups carry the same species twice: once is enough, provided both copies are the same
+two <- idx |> group_by(id) |> filter(n_distinct(fp) > 1) |> ungroup()
+stopifnot("a species differs between two map archives" = nrow(two) == 0)
+idx <- idx |> distinct(id, .keep_all = TRUE)
+
+# today's codes; LR/ are the lower-risk codes of assessments made before 2001 that were never revisited
+cat_code <- c(LC = "LC", NT = "NT", VU = "VU", EN = "EN", CR = "CR", DD = "DD", EX = "EX", EW = "EW", "LR/lc" = "LC", "LR/nt" = "NT", "LR/cd" = "NT",
+  "Least Concern" = "LC", "Near Threatened" = "NT", "Vulnerable" = "VU", "Endangered" = "EN", "Critically Endangered" = "CR", "Data Deficient" = "DD",
+  "Extinct" = "EX", "Extinct in the Wild" = "EW", "Lower Risk/least concern" = "LC", "Lower Risk/near threatened" = "NT", "Lower Risk/conservation dependent" = "NT")
+asm <- asm |> mutate(category = unname(cat_code[category_text]))
+if (anyNA(asm$category)) stop("unknown Red List category: ", paste(unique(asm$category_text[is.na(asm$category)]), collapse = ", "))
+glue("{nrow(tax)} taxa assessed, {nrow(idx)} with a map ({sum(idx$n_feat)} features)")
+```
+
+## Relate every taxon to WoRMS
+
+Three passes, each only on what the one before left: the local WoRMS export by name, synonym and IUCN's own synonyms
+(`iucn_match_worms()`); the WoRMS web service, because the export has no seagrass or AlgaeBase species
+(`worms_lookup()`, answers committed in `data/ranges/worms_lookup.csv`); and `data/ranges/worms_overrides.csv`, names a
+person decided, each with its evidence. A near spelling is never taken by itself: *Okamejei picta* (Ng et al. 2023) is
+one letter from *Okamejei pita* and another species.
+
+```{r}
+#| label: worms
+
+con_spp <- dbConnect(duckdb(), dbdir = path_expand(spp_db), read_only = TRUE)
+worms   <- dbGetQuery(con_spp, "SELECT taxonID, acceptedNameUsageID, scientificName, taxonomicStatus, kingdom, family, genus, isMarine FROM worms")
+dbDisconnect(con_spp, shutdown = TRUE)
+flag    <- worms |> filter(taxonomicStatus == "accepted") |> distinct(worms_id = taxonID, is_marine = isMarine)
+
+sp1 <- tax |> filter(level == "species")
+m1  <- iucn_match_worms(sp1 |> transmute(id_no = id, scientific_name, kingdom, family), worms, syn) |>
+  rename(id = id_no) |> left_join(flag, by = "worms_id")
+
+left <- sp1 |> semi_join(m1 |> filter(is.na(worms_id)), by = "id") |> filter(id %in% idx$id)
+web  <- worms_lookup(left$scientific_name, here("data/ranges/worms_lookup.csv"), ask = Sys.getenv("WORMS_ASK", "1") == "1")
+m2   <- worms_pick(web, left) |> inner_join(left |> select(id, scientific_name), by = "scientific_name")
+
+ov  <- read_csv(here("data/ranges/worms_overrides.csv")) |> rename(id = id_no)
+stopifnot("an override names another species than its id" = nrow(anti_join(ov, tax, by = c("id", "scientific_name"))) == 0)
+# the web answers know the marine flag of species the export lacks (Halophila, Gracilaria)
+flag2 <- bind_rows(flag, web |> filter(!is.na(valid_id)) |> transmute(worms_id = as.numeric(valid_id), is_marine) |> filter(!worms_id %in% flag$worms_id)) |> distinct(worms_id, .keep_all = TRUE)
+m3  <- ov |> transmute(id, worms_id, worms_name, match_type = "override") |> left_join(flag2, by = "worms_id")
+stopifnot("an override has no marine flag" = !anyNA(m3$is_marine[m3$id %in% left$id]))
+
+match <- bind_rows(m3, m2 |> filter(!id %in% ov$id), m1 |> filter(!id %in% c(ov$id, m2$id))) |>
+  select(id, worms_id, worms_name, match_type, is_marine)
+stopifnot(nrow(match) == nrow(sp1), !anyDuplicated(match$id))
+report_table(match |> filter(id %in% idx$id) |> count(match_type, worms_marine = is_marine) |> arrange(desc(n)),
+             caption = "Mapped species by how they were matched and WoRMS isMarine")
+```
+
+## Which species are built, and why the others are not
+
+```{r}
+#| label: eligible
+
+sp <- tax |> left_join(asm, by = "id") |> left_join(mov, by = "id") |> left_join(match, by = "id") |>
+  left_join(idx |> select(-sci_name), by = "id") |>
+  mutate(
+    iucn_marine = str_detect(systems, "Marine"),
+    reason = case_when(
+      level != "species"              ~ level,
+      is.na(key)                      ~ "no map in the download",
+      match_type == "ambiguous"       ~ "WoRMS name leads to several species",
+      match_type == "conflict"        ~ "IUCN synonym belongs to another species",
+      is.na(worms_id)                 ~ "not found in WoRMS",
+      !worms_is_marine_ok(is_marine)  ~ "not marine in WoRMS",
+      TRUE                            ~ NA),
+    eligible = is.na(reason))
+stopifnot("every species built is marine in WoRMS" = all(worms_is_marine_ok(sp$is_marine[sp$eligible])))
+report_table(sp |> count(reason = coalesce(reason, "built"), iucn_marine) |> pivot_wider(names_from = iucn_marine, values_from = n, values_fill = 0, names_prefix = "IUCN marine ") |> arrange(desc(`IUCN marine TRUE`)),
+             caption = "Every assessed taxon, built or with its reason")
+
+# for a person to read: names without a WoRMS species, and marine at IUCN but not at WoRMS
+review <- sp |> filter(!eligible, iucn_marine, level == "species") |>
+  select(id, scientific_name, authority, class, family, category, match_type, worms_id, worms_name, is_marine, reason) |> arrange(reason, class, scientific_name)
+write_csv(review, here("data/ranges/iucn_not_built.csv"), na = "")
+
+# two IUCN species that WoRMS calls one: their ranges are parts of one accepted species and the merge joins them
+lumped <- sp |> filter(eligible) |> group_by(worms_id) |> filter(n() > 1) |> ungroup()
+glue("{sum(sp$eligible)} species to build; {n_distinct(sp$worms_id[sp$eligible])} WoRMS species ({n_distinct(lumped$worms_id)} of them from {nrow(lumped)} IUCN species)")
+```
+
+## Build
+
+```{r}
+#| label: build
+
+todo  <- sp |> filter(eligible)
+n_max <- as.integer(Sys.getenv("RANGES_TEST_N", "0"))      # a spread of n species, and no release is written (a large n builds all: the store keeps them)
+if (n_max > 0) todo <- todo |> arrange(n_bytes) |> slice(unique(round(seq(1, n(), length.out = n_max))))
+t0    <- Sys.time()
+built <- ranges_build(todo |> mutate(sci_name = scientific_name), cfg$dir_store, ds_key, cfg$cellid_tif, cfg$area_tif, workers = cfg$workers)
+log_info("{nrow(built)} species in {round(difftime(Sys.time(), t0, units = 'mins'), 1)} min: {paste(names(table(built$status)), table(built$status), collapse = ', ')}")
+report_table(count(built, status), caption = "Species built in this run; `kept` = unchanged since an earlier one")
+if (any(built$status == "failed")) report_table(built |> filter(status == "failed") |> left_join(select(sp, id, scientific_name), by = "id"), caption = "Failed")
+```
+
+## Gates
+
+```{r}
+#| label: gates
+
+chk <- range_gates(cfg, todo, built)      # stops on a failed species, a missing check, or a check that fails without a written reason
+report_table(chk$summary, caption = "Checks on every species and code combination")
+```
+
+```{r}
+#| label: fig-area
+#| fig-cap: "Area of each range measured twice: polygons by arithmetic, cells weighted by the fraction covered"
+
+ggplot(chk$checks |> filter(!from_point, area_km2 > 0), aes(area_km2, pmax(abs(area_pixel_km2 / area_km2 - 1), 1e-9))) +
+  geom_point(size = 0.4, alpha = 0.3) + geom_hline(yintercept = 0.001, linetype = 2) + scale_x_log10() + scale_y_log10() +
+  labs(x = "Range area (km²)", y = "Relative difference, pixels against polygons") + theme_minimal()
+```
+
+A second rasterizer on a sample: `terra`'s touches rule, which made every earlier release's cells.
+
+```{r}
+#| label: second_engine
+
+second <- range_second_engine(cfg, todo, n = 40)
+report_table(second |> summarise(species = n(), worst_share = max((only_here + only_terra) / n_cells), cells = sum(n_cells), only_here = sum(only_here), only_terra = sum(only_terra)),
+             caption = "Cells of the same polygons by two rasterizers")
+stopifnot("the two rasterizers disagree" = all((second$only_here + second$only_terra) / second$n_cells < 0.01 | second$only_here + second$only_terra <= 4))
+```
+
+## The release
+
+```{r}
+#| label: release
+
+if (n_max == 0) {
+  rel <- range_release(cfg, sp |> select(id, key, scientific_name, authority, kingdom, class, family, level, worms_id, worms_name, match_type,
+    worms_marine = is_marine, iucn_marine, category, assessment_id, assessment_date, year_published, trend, movement, depth_upper_m, depth_lower_m,
+    eligible, reason, n_feat, n_polygon, n_point, fp), chk$checks)
+  report_table(rel$counts, caption = glue("ranges.duckdb of Red List {rl_ver}"))
+  report_table(rel$since, caption = "Species by the release in which their present range first appeared")
+} else log_warn("RANGES_TEST_N: no release written")
+```
+
+What the presence, origin and season codes hold, and how much each part adds beyond the mask:
+
+```{r}
+#| label: codes
+
+report_table(chk$checks |> mutate(presence = iucn_code_label(presence, "presence"), origin = iucn_code_label(origin, "origin"), seasonal = iucn_code_label(seasonal, "seasonal")) |>
+  summarise(species = n_distinct(id), million_cells = round(sum(n_cells) / 1e6, 2), .by = c(presence, origin, seasonal, from_point, in_mask)) |> arrange(desc(species)),
+  caption = "Range parts by code")
+
+# the open question on the mask: introduced and vagrant parts are inside it today, as they always were
+om <- chk$checks |> filter(in_mask) |> summarise(all_origin = sum(n_cells), native = sum(n_cells[!origin %in% c(3, 4)]), .by = id) |> filter(native < all_origin)
+glue("{nrow(om)} species have introduced or vagrant parts in the mask; {sum(om$native == 0)} have nothing else")
+```
+
+## Against the ingest it replaces
+
+```{r}
+#| label: compare
+
+dir_old <- glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}")
+if (n_max == 0 && dir_exists(dir_old)) {
+  cmp <- ranges_compare(todo, cfg$dir_store, dir_old, workers = cfg$workers)
+  old <- read_csv(glue("{dir_old}/../model_{ds_key}.csv"))
+  report_table(tibble(
+    what = c("species built here", "species in the present ingest", "in both", "same cells (Jaccard ≥ 0.999)", "nearly (≥ 0.95)", "changed (< 0.95)", "in the present ingest and not built here"),
+    n    = c(nrow(todo), nrow(old), nrow(cmp), sum(cmp$jaccard >= 0.999), sum(cmp$jaccard >= 0.95 & cmp$jaccard < 0.999), sum(cmp$jaccard < 0.95), sum(!old$id_no %in% todo$id))),
+    caption = glue("Red List {rl_ver} against dist/dataset={ds_key} of {ver}"))
+  gone <- old |> filter(!id_no %in% todo$id) |> left_join(sp |> select(id, now = scientific_name, reason), by = c("id_no" = "id")) |>
+    mutate(reason = coalesce(reason, "id no longer in the download"))
+  report_table(count(gone, reason, sort = TRUE), caption = "Why a species of the present ingest is not built")
+  write_csv(bind_rows(gone |> transmute(id = id_no, scientific_name = sci_name, change = reason),
+                      cmp |> filter(jaccard < 0.95) |> left_join(select(sp, id, scientific_name), by = "id") |> transmute(id, scientific_name, change = "range redrawn", jaccard = round(jaccard, 4))),
+            here("data/ranges/iucn_changes.csv"), na = "")
 }
-invisible(parallel::mclapply(seq_len(nrow(todo)),
-  function(i) tryCatch(one(i), error = function(e) "error"),
-  mc.cores = n_workers, mc.preschedule = FALSE))
-glue("{nrow(sp_all)} IUCN marine species across {length(unique(sp_all$group))} groups")
 ```
 
-## Outputs + manifest
+## Merge input of a release (off by default)
+
+`RANGES_DIST` names the release to write to, and must be the one `libs/paths.R` says is being worked on. The value is
+the extinction-risk score of the category, as `merge_models` reads it today.
 
 ```{r}
-#| label: outputs
+#| label: dist
 
-pq   <- dir_ls(dir_dist, glob = "*.parquet")
-con  <- dbConnect(duckdb())
-smry <- dbGetQuery(con, glue(
-  "SELECT count(DISTINCT mdl_key) n_models, count(*) n_cells, min(val) v_min, max(val) v_max
-     FROM read_parquet('{dir_dist}/*.parquet')"))
-# order-independent content fingerprint of the on-disk surface (not the ingest run)
-h <- msens::hash_parquet(glue("{dir_dist}/*.parquet"), con)
-dbDisconnect(con, shutdown = TRUE)
-msens::report_table(smry, caption = "rng_iucn model_cell surface")
+range_dist(cfg, todo |> filter(category %in% c("CR", "EN", "VU", "NT", "LC", "DD")) |> transmute(
+  id, key, id_no = id, sci_name = scientific_name, worms_id, category, class, er_score = compute_er_score(paste0("IUCN:", category)), mdl_key = mdl_key_raw(ds_key, id)),
+  manifest, test = n_max > 0)
+```
 
-# content-addressed manifest: deterministic, no wall-clock, no machine paths ->
-# downstream targets re-run only when this surface's content actually changes
-msens::write_manifest(
-  manifest, target = "ingest_rng_iucn", content_hash = h,
-  stats = list(ds_key = ds_key, ver = ver, n_species = nrow(sp_all),
-               n_models = smry$n_models, n_cells = smry$n_cells,
-               v_min = smry$v_min, v_max = smry$v_max, n_parquet = length(pq)),
-  force = msens::force_target("ingest_rng_iucn"))
+## Manifest
+
+```{r}
+#| label: manifest
+
+if (n_max == 0) write_manifest(
+  here("data/manifests/ranges_rng_iucn.json"), target = "ranges_rng_iucn", content_hash = rel$hash,
+  stats = list(ds_key = ds_key, version = rl_ver, n_taxa = nrow(sp), n_mapped = nrow(idx), n_built = nrow(todo), n_worms = n_distinct(todo$worms_id),
+               n_cells = rel$counts$n_cell, msens = as.character(packageVersion("msens"))))
 ```
