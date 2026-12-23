@@ -84,6 +84,8 @@ range_release <- function(cfg, sp, checks) {
 range_dist <- function(cfg, sp, manifest, test = FALSE) {
   want <- Sys.getenv("RANGES_DIST")
   if (!nzchar(want) || test) { logger::log_info("merge input not written (RANGES_DIST unset{if (test) ' or a test run' else ''})"); return(invisible(NULL)) }
+  # the 2026 ranges enter with v12 (Ben, 2026-12-23): v1 to v11 stay as they were released
+  if (as.integer(gsub("[^0-9]", "", want)) < 12L) stop("the new ranges are for v12 and later; ", want, " keeps the ranges it was built with")
   if (want != ver) stop("RANGES_DIST=", want, " but libs/paths.R is set to ", ver)
   dir_dist <- fs::path_expand(glue::glue("{dir_big_v}/marine-atlas/dist/dataset={cfg$ds_key}"))
   tmp      <- paste0(dir_dist, ".new"); if (fs::dir_exists(tmp)) fs::dir_delete(tmp)

@@ -1,0 +1,358 @@
+---
+title: "Review the IUCN ranges: which parts constrain a model, what is left out, what changed"
+editor_options:
+  chunk_output_type: console
+---
+
+For Ben Best and Tim White, before the new Red List ranges go into **v12**. `ingest_iucnredlist.org_ranges.qmd` built them;
+this page only reads what it wrote. An IUCN range comes in parts, each coded for **presence** (extant, possibly extant …) and
+**origin** (native, introduced, vagrant …). The union of the parts we accept is the **mask**: a distribution model is
+kept only inside it, and a species' share is divided by its whole mask.
+
+```{r}
+#| label: setup
+
+librarian::shelf(DBI, dplyr, duckdb, fs, ggplot2, glue, here, knitr, purrr, readr, sf, stringr, tibble, tidyr, quiet = T)
+source(here("libs/paths.R"))
+options(readr.show_col_types = F, scipen = 9, knitr.kable.NA = "")
+
+rl_ver  <- Sys.getenv("IUCN_RELEASE", "2026-2")
+ver_old <- Sys.getenv("RANGES_VER_OLD", "v11")                  # the release that holds the ranges in use now
+dir_rl  <- path_expand(glue("{dir_raw}/iucnredlist.org/{rl_ver}"))
+dir_rng <- path_expand(glue("{dir_derived}/ranges/rng_iucn"))
+dir_v   <- path_expand(glue("{dir_derived}/{ver_old}"))
+db_rng  <- glue("{dir_rng}/{rl_ver}/ranges.duckdb")
+db_old  <- glue("{dir_v}/sdm.duckdb")
+stopifnot("run ingest_iucnredlist.org_ranges.qmd first" = file_exists(db_rng), "no sdm.duckdb of the old release" = file_exists(db_old))
+
+con <- dbConnect(duckdb())
+invisible(map(c(
+  glue("SET memory_limit = '{Sys.getenv('REVIEW_MEMORY_GB', '8')}GB'"), "SET threads = 4", "LOAD spatial",
+  glue("ATTACH '{db_rng}' AS r (READ_ONLY)"), glue("ATTACH '{db_old}' AS o (READ_ONLY)"),
+  "CREATE TEMP TABLE us AS SELECT cell_id FROM o.cell WHERE in_usa",
+  "CREATE TEMP TABLE sea AS SELECT cell_id FROM o.cell"), \(s) dbExecute(con, s)))
+q  <- function(...) as_tibble(dbGetQuery(con, glue(..., .envir = parent.frame())))
+n0 <- function(x) format(x, big.mark = ",", trim = TRUE)
+sp <- q("SELECT * FROM read_parquet('{dir_rng}/{rl_ver}/species.parquet')")     # every assessed taxon, mapped or not
+stopifnot("cod is assessed and unmapped: the species table must hold it" = "Gadus morhua" %in% sp$scientific_name, "no US cells" = q("SELECT count(*) n FROM us")$n > 5e5)
+
+# ordered: a cell in two parts belongs to the first
+part_sql <- "CASE WHEN origin IN (3, 4) THEN CASE origin WHEN 3 THEN 'introduced' ELSE 'vagrant' END
+                  WHEN presence = 3 THEN 'possibly extant' ELSE 'native' END"
+part_col <- c(native = "#2a78d6", `possibly extant` = "#1baf7a", introduced = "#eb6834", vagrant = "#4a3aa7")
+```
+
+## How many ranges reach US waters
+
+The study area is `ply_boem-usa.gpkg`, the polygon that runs to the shore and went to Gabriel Reygondeau as the AquaX mask.
+A range counts when its mask has a 0.05° cell that the polygon touches.
+
+```{r}
+#| label: study-area
+
+sa <- terra::rasterize(terra::project(terra::vect(path_expand(glue("{dir_derived}/v1/ply_boem-usa.gpkg"))), "EPSG:4326"),
+                       terra::rast(path_expand(cellid_tif)), touches = TRUE)
+dbWriteTable(con, "sa", tibble(cell_id = which(!is.na(terra::values(sa, mat = FALSE)))), temporary = TRUE)
+in_sa <- q("SELECT DISTINCT id FROM r.range_cell JOIN sa USING (cell_id) WHERE in_mask")
+old_n <- q("SELECT count(DISTINCT mdl_key) n FROM read_parquet('{dir_v}/marine-atlas/dist/dataset=rng_iucn/*.parquet') JOIN sa USING (cell_id)")$n
+sp |> semi_join(in_sa, by = "id") |> count(class, sort = TRUE) |> transmute(Class = str_to_title(class), Ranges = n0(n)) |>
+  kable(align = "lr", caption = glue("{n0(nrow(in_sa))} ranges overlap the study area; {ver_old} uses {n0(old_n)}"))
+```
+
+## Introduced and vagrant parts
+
+The mask takes any origin today. The table compares what the introduced and vagrant parts add to the native range, over the
+whole ocean and in US waters. **Times larger** is how much the denominator of the species' share grows because of them.
+
+```{r}
+#| label: parts
+
+invisible(dbExecute(con, glue("
+  CREATE TEMP TABLE parts AS
+  SELECT id, cell_id, arg_min(part, ord) part FROM (
+    SELECT id, cell_id, {part_sql} part, CASE WHEN origin IN (3, 4) THEN 2 + origin WHEN presence = 3 THEN 2 ELSE 1 END ord
+    FROM r.range_cell JOIN sea USING (cell_id) WHERE in_mask AND id IN (SELECT id FROM r.\"check\" WHERE in_mask AND origin IN (3, 4)))
+  GROUP BY ALL")))
+d_parts <- q("
+  SELECT id, part, count(*) n, count(u.cell_id) n_us FROM parts LEFT JOIN us u USING (cell_id) GROUP BY ALL") |>
+  mutate(kind = if_else(part %in% c("introduced", "vagrant"), part, "kept")) |>
+  summarise(n = sum(n), n_us = sum(n_us), .by = c(id, kind)) |>
+  pivot_wider(names_from = kind, values_from = c(n, n_us), values_fill = 0)
+for (v in c("n_introduced", "n_vagrant", "n_us_introduced", "n_us_vagrant")) if (!v %in% names(d_parts)) d_parts[[v]] <- 0
+d_parts <- d_parts |>
+  mutate(added = n_introduced + n_vagrant, us_added = n_us_introduced + n_us_vagrant, times = (n_kept + added) / n_kept) |>
+  left_join(select(sp, id, scientific_name, category), by = "id") |> arrange(desc(us_added), desc(added))
+stopifnot("a species is listed twice" = !anyDuplicated(d_parts$id))
+
+d_parts |> transmute(Species = glue("*{scientific_name}*"), Category = category, `Native cells` = n0(n_kept), Introduced = n0(n_introduced), Vagrant = n0(n_vagrant),
+                     `Times larger` = round(times, 1), `US native` = n0(n_us_kept), `US added` = n0(us_added)) |>
+  kable(align = "llrrrrrr", caption = glue("{nrow(d_parts)} species; {sum(d_parts$us_added > 0)} gain cells in US waters. Ocean cells of 0.05°; land inside a polygon does not count."))
+```
+
+```{r}
+#| label: map-functions
+
+land <- suppressWarnings(st_cast(st_geometry(rnaturalearth::ne_countries(scale = 50, returnclass = "sf")), "POLYGON"))
+# blocks of k cells, in the frame (-180..180 or 0..360) that needs less width
+blocks <- function(i, tbl = "parts", k = 5L) {
+  d <- q("SELECT part, (1 + (cell_id - 1) // 7200 - 1) // {k} br, ((cell_id - 1) % 7200) // {k} bc, count(*) n FROM {tbl} WHERE id = {i} GROUP BY ALL") |>
+    slice_max(n, n = 1, with_ties = FALSE, by = c(br, bc)) |>
+    mutate(x = -180 + (bc + .5) * k * .05, y = 90 - (br + .5) * k * .05)
+  x2 <- d$x %% 360
+  if (diff(range(x2)) < diff(range(d$x)) - 1) d$x <- x2
+  d
+}
+map_parts <- function(d, col = part_col, w = 5 * .05) {
+  xl <- range(d$x) + c(-3, 3); yl <- pmin(pmax(range(d$y) + c(-3, 3), -88), 88)
+  if (diff(xl) < 25) xl <- mean(xl) + c(-12.5, 12.5); if (diff(yl) < 14) yl <- mean(yl) + c(-7, 7)
+  world <- if (max(xl) > 180) c(land, st_set_crs(land + c(360, 0), st_crs(land))) else land
+  ggplot() + geom_tile(data = d, aes(x, y, fill = factor(part, names(col))), width = w, height = w) +
+    geom_sf(data = st_sf(geometry = world), fill = "grey88", colour = "grey65", linewidth = .1) +
+    scale_fill_manual(values = col, name = NULL, drop = TRUE) + coord_sf(xlim = xl, ylim = yl, expand = FALSE) +
+    labs(x = NULL, y = NULL) + theme_minimal(base_size = 10) + theme(legend.position = "bottom", panel.grid = element_line(linewidth = .15))
+}
+show_species <- function(r) {
+  cat(glue("\n\n### {r$scientific_name} ({r$category})\n\n{n0(r$n_kept)} cells without the added parts, {n0(r$added)} added ({round(r$times, 1)} times larger). US waters: {n0(r$n_us_kept)} and {n0(r$us_added)}.\n\n"))
+  print(map_parts(blocks(r$id))); cat("\n\n")
+}
+```
+
+## Maps: species that gain US cells
+
+```{r}
+#| label: maps-us
+#| results: asis
+#| fig-width: 8
+#| fig-height: 4.6
+
+pwalk(d_parts |> filter(us_added > 0), \(...) show_species(list(...)))
+```
+
+## Maps: the other species with added parts
+
+These gain nothing in US waters, but their share is still divided by the larger range.
+
+```{r}
+#| label: maps-other
+#| results: asis
+#| fig-width: 7
+#| fig-height: 3.8
+
+pwalk(d_parts |> filter(us_added == 0), \(...) show_species(list(...)))
+```
+
+## Possibly extant parts
+
+IUCN codes a part **possibly extant** when nobody has confirmed the species there. It is in the mask today, whatever its origin.
+
+```{r}
+#| label: possibly
+
+ids3 <- q("SELECT DISTINCT id FROM r.\"check\" WHERE in_mask AND presence = 3")
+d3 <- q("
+  WITH c AS (SELECT id, cell_id, min(presence) p FROM r.range_cell JOIN sea USING (cell_id) WHERE in_mask AND id IN (SELECT id FROM r.\"check\" WHERE in_mask AND presence = 3) GROUP BY ALL)
+  SELECT id, count(*) n, count(*) FILTER (p = 3) n3, count(u.cell_id) us, count(u.cell_id) FILTER (p = 3) us3
+  FROM c LEFT JOIN us u USING (cell_id) GROUP BY id") |> left_join(select(sp, id, scientific_name, class, category), by = "id")
+stopifnot("a species was added" = all(d3$id %in% ids3$id))
+d3 |> filter(us3 > 0) |> arrange(desc(us3 / us), desc(us3)) |> head(40) |>
+  transmute(Species = glue("*{scientific_name}*"), Class = str_to_title(class), Category = category, `US cells` = n0(us), `US possibly extant only` = n0(us3),
+            `Share of US cells` = scales::percent(us3 / us, 1), `Whole range, times larger` = if_else(n > n3, n0(round(n / pmax(n - n3, 1), 1)), "no other part")) |>
+  kable(align = "lllrrrr", caption = glue("{nrow(d3)} species have a possibly extant part; {sum(d3$us3 > 0)} in US waters, {sum(d3$us3 == d3$us & d3$us > 0)} of them with nothing else there. The first 40 by share."))
+```
+
+## Species IUCN calls marine and WoRMS does not
+
+WoRMS decides, so these are left out. Its flag can be wrong, and IUCN records the habitats of every species, which is
+independent evidence. The groups below use the habitats IUCN rates suitable. **Sea** means neritic, oceanic or deep-sea
+habitat other than estuaries. The first group has sea habitat and nothing inland: there the WoRMS flag is most likely wrong.
+
+FishBase and AquaMaps are shown beside it, but they are **not independent of WoRMS**. FishBase carries the same water flags, with
+the same errors: it marks the skate *Dentiraja endeavouri* brackish only, while its own notes place it on the outer shelf and upper
+slope to 500 m. AquaMaps models almost none of these species. FishBase's **depth** is separate evidence, so it is listed too.
+Every species is in `data/ranges/marine_conflicts.csv`, with an empty `decision` column.
+
+```{r}
+#| label: not-marine
+
+nm    <- read_csv(here("data/ranges/iucn_not_built.csv")) |> filter(reason == "not marine in WoRMS") |>
+  select(id, scientific_name, class) |> left_join(select(sp, id, category, iucn_marine), by = "id")
+gpkgs <- dir_ls(glue("{dir_rl}/rng_dir"), recurse = 1, glob = "*spatial_data.gpkg")
+invisible(dbExecute(con, "CREATE TEMP TABLE up AS SELECT cell_id, -180 + ((cell_id - 1) % 7200 + .5) * .05 x, 90 - ((cell_id - 1) // 7200 + .5) * .05 y FROM us"))
+one <- function(f) {
+  g <- st_read(f, query = glue("SELECT id_no, geom FROM exported WHERE presence IN (1, 2, 3) AND id_no IN ({paste(nm$id, collapse = ',')})"), quiet = TRUE)
+  g[st_geometry_type(g) %in% c("POLYGON", "MULTIPOLYGON"), ]
+}
+g <- parallel::mclapply(gpkgs, one, mc.cores = 4)
+stopifnot("a map file could not be read" = !any(map_lgl(g, inherits, "try-error")))
+g <- g |> keep(\(x) nrow(x) > 0) |> map(\(x) st_sf(id_no = x$id_no, geometry = st_geometry(x))) |> bind_rows()
+u <- dbGetQuery(con, "SELECT * FROM up")
+in_us <- function(p) {      # US cells whose centre lies in the polygon: bounding box first
+  b <- st_bbox(p); i <- which(u$x >= b$xmin & u$x <= b$xmax & u$y >= b$ymin & u$y <= b$ymax)
+  if (!length(i)) return(integer())
+  u$cell_id[i][lengths(st_intersects(st_as_sf(u[i, ], coords = c("x", "y"), crs = 4326), st_make_valid(p))) > 0]
+}
+sf_use_s2(FALSE)
+hit <- suppressMessages(tibble(id = g$id_no, cells = parallel::mclapply(seq_len(nrow(g)), \(i) in_us(st_geometry(g)[i]), mc.cores = 4, mc.preschedule = FALSE))) |>
+  (\(d) { stopifnot("a polygon failed" = !any(map_lgl(d$cells, inherits, "try-error"))); d })() |>
+  summarise(us_cells = n_distinct(unlist(cells)), .by = id) |> filter(us_cells > 0)
+
+hab <- q("SELECT DISTINCT internalTaxonId::DOUBLE id, code, suitability FROM read_csv('{dir_rl}/rng_dir/*/habitats.csv', union_by_name = true, all_varchar = true)") |>
+  filter(id %in% nm$id, is.na(suitability) | suitability != "Marginal") |>
+  mutate(top = as.integer(str_extract(code, "^[0-9]+")),
+         k   = case_when(code %in% c("9.10", "12.7") | top == 13 ~ "estuary", top %in% 9:11 ~ "sea", top == 12 ~ "shore", top == 5 ~ "inland", TRUE ~ "other")) |>
+  distinct(id, code, k) |> count(id, k) |> pivot_wider(names_from = k, values_from = n, values_fill = 0)
+grp <- c("1 sea habitat, none inland", "2 sea and inland", "3 estuary or shore, none inland", "4 estuary or shore, and inland", "5 inland only", "6 no habitat given")
+# FishBase and SeaLifeBase (CC BY-NC): water flags, by WoRMS id first, then by any name of the species
+dir_fb <- path_expand(glue("{dir_raw}/fishbase.org/v25.04")); dir_create(dir_fb)
+for (d in c("fb", "slb")) for (t in c("species", "synonyms")) {
+  f <- path(dir_fb, glue("{d}_{t}.parquet"))
+  if (!file_exists(f)) download.file(glue("https://huggingface.co/datasets/cboettig/fishbase/resolve/main/data/{d}/v25.04/parquet/{t}.parquet"), f, mode = "wb", quiet = TRUE)
+}
+fb <- map(c("fb", "slb"), \(d) q("
+  WITH s AS (SELECT SpecCode, Genus || ' ' || Species nm, abs(Saltwater) salt, abs(Brack) brack, abs(Fresh) fresh, DepthRangeDeep deep FROM read_parquet('{dir_fb}/{d}_species.parquet'))
+  SELECT lower(nm) nm, NULL::INT worms_id, salt, brack, fresh, deep, 1 pref FROM s
+  UNION ALL SELECT lower(y.SynGenus || ' ' || y.SynSpecies), TRY_CAST(y.AphiaPK AS INT), salt, brack, fresh, deep, 2 FROM read_parquet('{dir_fb}/{d}_synonyms.parquet') y JOIN s USING (SpecCode)
+  WHERE y.Status IN ('accepted name', 'synonym')")) |> bind_rows() |> filter(!is.na(salt))
+fb_of <- function(d) {                                   # d: id, scientific_name, worms_id, worms_name
+  by_id <- d |> inner_join(filter(fb, !is.na(worms_id)) |> select(-nm), by = "worms_id", relationship = "many-to-many") |> mutate(o = 0)
+  by_nm <- bind_rows(transmute(d, id, nm = str_to_lower(scientific_name), o = 1), transmute(d, id, nm = str_to_lower(worms_name), o = 2)) |>
+    inner_join(select(fb, -worms_id), by = "nm", relationship = "many-to-many")
+  bind_rows(select(by_id, id, o, pref, salt, brack, fresh, deep), select(by_nm, id, o, pref, salt, brack, fresh, deep)) |> arrange(o, pref) |> distinct(id, .keep_all = TRUE) |> select(id, salt, brack, fresh, deep)
+}
+am <- read_csv(glue("{dir_v}/marine-atlas/dist/model_am.csv"))$taxa |> str_to_lower() |> unique()
+nm <- nm |> left_join(select(sp, id, worms_id, worms_name), by = "id") |> (\(d) left_join(d, fb_of(d), by = "id"))() |>
+  mutate(aquamaps = str_to_lower(scientific_name) %in% am | str_to_lower(worms_name) %in% am,
+         saltwater = case_when(is.na(salt) ~ "not listed", salt == 1 ~ "yes", TRUE ~ "no"))
+
+con_nm <- nm |> left_join(hab, by = "id") |> left_join(hit, by = "id") |> mutate(across(c(sea, shore, estuary, inland, us_cells), \(x) coalesce(as.integer(x), 0L)),
+  group = case_when(sea > 0 & inland == 0 ~ grp[1], sea > 0 ~ grp[2], shore + estuary > 0 & inland == 0 ~ grp[3], shore + estuary > 0 ~ grp[4], inland > 0 ~ grp[5], TRUE ~ grp[6])) |>
+  arrange(group, desc(us_cells), desc(coalesce(deep, 0)), class, scientific_name)
+stopifnot("a conflict is lost or doubled" = setequal(con_nm$id, nm$id), !anyDuplicated(con_nm$id))
+f_dec <- here("data/ranges/marine_conflicts.csv")      # a decision written there survives a re-render
+dec   <- if (file_exists(f_dec)) read_csv(f_dec, col_types = cols(decision = "c")) |> select(id, decision) else tibble(id = numeric(), decision = character())
+con_nm |> left_join(dec, by = "id") |> select(id, scientific_name, class, category, group, sea, shore, estuary, inland, saltwater, depth_max_m = deep, aquamaps, us_cells, decision) |> write_csv(f_dec, na = "")
+
+con_nm |> summarise(Species = n(), Fishes = sum(class %in% c("ACTINOPTERYGII", "CHONDRICHTHYES")), `FishBase saltwater` = sum(saltwater == "yes"), `In AquaMaps` = sum(aquamaps), `Reach US waters` = sum(us_cells > 0), .by = group) |> arrange(group) |> rename(`IUCN habitat` = group) |>
+  kable(caption = glue("{nrow(nm)} species in conflict, {nrow(hit)} of them in US waters (cell centre inside the polygon)"))
+```
+
+```{r}
+#| label: not-marine-lists
+
+show_conf <- function(d, cap) d |> transmute(Species = glue("*{scientific_name}*"), Class = str_to_title(class), Category = category, `IUCN habitat` = str_sub(group, 3), `FishBase saltwater` = saltwater, `FishBase depth to, m` = deep, AquaMaps = if_else(aquamaps, "yes", "no"), `US cells` = n0(us_cells)) |>
+  kable(align = "lllllrlr", caption = cap)
+show_conf(filter(con_nm, us_cells > 0), "Conflicts that reach US waters")
+show_conf(filter(con_nm, group == grp[1]), "Sea habitat and none inland at IUCN, worldwide: the WoRMS flag is most likely wrong")
+```
+
+The opposite conflict: species WoRMS calls marine, so they are built, while FishBase gives them no saltwater.
+
+```{r}
+#| label: not-saltwater
+
+rev <- sp |> filter(eligible) |> select(id, scientific_name, class, category, worms_id, worms_name, iucn_marine) |> (\(d) inner_join(d, fb_of(d), by = "id"))() |> filter(salt == 0)
+rev <- rev |> left_join(q("SELECT id, count(DISTINCT cell_id) us FROM r.range_cell JOIN us USING (cell_id) WHERE in_mask AND id IN ({paste(c(-1, rev$id), collapse = ',')}) GROUP BY id"), by = "id") |> mutate(us = coalesce(us, 0)) |> arrange(desc(us), scientific_name)
+write_csv(rev, here("data/ranges/marine_conflicts_reverse.csv"))
+rev |> filter(us > 0) |> transmute(Species = glue("*{scientific_name}*"), Category = category, `Marine at IUCN` = if_else(iucn_marine, "yes", "no"), Brackish = if_else(brack == 1, "yes", "no"), `US cells` = n0(us)) |>
+  kable(align = "llllr", caption = glue("{nrow(rev)} built species have no saltwater flag at FishBase; {sum(rev$us > 0)} of them reach US waters"))
+```
+
+## Ranges that changed most in US waters
+
+Species in both the new download and the ranges `r ver_old` uses, by the US cells that differ.
+
+```{r}
+#| label: redrawn
+
+chg  <- read_csv(here("data/ranges/iucn_changes.csv")) |> filter(change == "range redrawn")
+old_f <- glue("{dir_v}/marine-atlas/dist/dataset=rng_iucn/*.parquet")
+invisible(dbExecute(con, glue("
+  CREATE TEMP TABLE redrawn AS
+  WITH o AS (SELECT DISTINCT split_part(mdl_key, '|', 2)::INT id, cell_id FROM read_parquet('{old_f}') WHERE split_part(mdl_key, '|', 2)::INT IN ({paste(chg$id, collapse = ',')})),
+       n AS (SELECT DISTINCT id::INT id, cell_id FROM r.range_cell WHERE in_mask AND id IN ({paste(chg$id, collapse = ',')}))
+  SELECT coalesce(o.id, n.id) id, coalesce(o.cell_id, n.cell_id) cell_id,
+    CASE WHEN o.id IS NULL THEN 'only new' WHEN n.id IS NULL THEN 'only old' ELSE 'both' END part
+  FROM o FULL JOIN n ON o.id = n.id AND o.cell_id = n.cell_id")))
+d_chg <- q("SELECT id, count(*) FILTER (part = 'both') us_both, count(*) FILTER (part = 'only old') us_old, count(*) FILTER (part = 'only new') us_new
+            FROM redrawn JOIN us USING (cell_id) GROUP BY id") |>
+  left_join(select(sp, id, scientific_name, class, category, year_published), by = "id") |> mutate(differ = us_old + us_new) |> filter(differ > 0) |> arrange(desc(differ))
+d_chg |> head(40) |> transmute(Species = glue("*{scientific_name}*"), Class = str_to_title(class), Category = category, Assessed = year_published,
+                               `In both` = n0(us_both), `Only before` = n0(us_old), `Only now` = n0(us_new)) |>
+  kable(align = "llllrrr", caption = glue("{nrow(d_chg)} of {nrow(chg)} redrawn species differ in US waters; the first 40, in US cells"))
+```
+
+```{r}
+#| label: maps-redrawn
+#| results: asis
+#| fig-width: 7
+#| fig-height: 3.8
+
+pwalk(head(d_chg, 12), \(id, scientific_name, category, ...) {
+  cat(glue("\n\n### {scientific_name} ({category}), redrawn\n\n"), "\n\n")
+  print(map_parts(blocks(id, "redrawn"), c(both = "#2a78d6", `only old` = "#eb6834", `only new` = "#1baf7a"))); cat("\n\n")
+})
+```
+
+## Fishes not in any download
+
+The open copy of the Red List at GBIF lists every assessed species with no range. These marine fishes (by WoRMS) are in it
+and in none of the downloads. Nearly all belong to brackish and freshwater families, which a search filtered on IUCN's
+**Marine** system does not return. Search these families without that filter.
+
+```{r}
+#| label: not-downloaded
+
+f_gbif <- path(dir_rl, "gbif", "iucn-latest.zip")
+if (!file_exists(f_gbif)) {
+  dir_create(path_dir(f_gbif)); tmp <- paste0(f_gbif, ".part")
+  download.file("https://hosted-datasets.gbif.org/datasets/iucn/iucn-latest.zip", tmp, mode = "wb", quiet = TRUE); file_move(tmp, f_gbif)
+}
+tx  <- unzip(f_gbif, "taxon.txt", exdir = path_temp("gbif"))
+syn <- dir_ls(glue("{dir_rl}/rng_dir"), recurse = 1, glob = "*/synonyms.csv") |> map(\(f) read_csv(f, col_types = cols(.default = "c"))) |> bind_rows() |>
+  filter(is.na(infraType)) |> transmute(nm = str_to_lower(glue("{genusName} {speciesName}"))) |> distinct()
+invisible(dbExecute(con, glue("ATTACH '{path_expand(spp_db)}' AS spp (READ_ONLY)")))
+gap <- q("
+  SELECT column00 id, column04 AS class, column05 AS ord, column06 AS family, column07 || ' ' || column08 scientific_name
+  FROM read_csv('{tx}', delim = '\t', header = false, all_varchar = true, quote = '', strict_mode = false, max_line_size = 20000000)
+  WHERE column10 = 'species' AND column12 = 'accepted'
+    AND lower(column07 || ' ' || column08) IN (SELECT lower(scientificName) FROM spp.worms WHERE taxonRank ILIKE 'species' AND isMarine = 1)") |>
+  filter(!as.numeric(id) %in% sp$id, !scientific_name %in% sp$scientific_name, !str_to_lower(scientific_name) %in% syn$nm, class != "AVES")   # birds come from BirdLife
+stopifnot("the GBIF copy lists no gap at all: was it read?" = nrow(gap) > 0)
+write_csv(arrange(gap, class, ord, family, scientific_name), here("data/ranges/iucn_not_downloaded.csv"))
+
+gap |> filter(class == "ACTINOPTERYGII") |> summarise(n = n(), Species = paste0("*", sort(scientific_name), "*", collapse = ", "), .by = c(ord, family)) |> arrange(ord, family) |>
+  transmute(Order = str_to_title(ord), Family = str_to_title(family), Species, n) |>
+  kable(align = "lllr", caption = glue("{sum(gap$class == 'ACTINOPTERYGII')} ray-finned fishes in no download; the other classes are in data/ranges/iucn_not_downloaded.csv"))
+```
+
+```{r}
+#| label: not-downloaded-classes
+
+count(gap, class, sort = TRUE) |> transmute(Class = str_to_title(class), Species = n) |> kable(caption = "Marine species in no download, by class, birds aside")
+```
+
+## Name matches made by hand
+
+These names are not in WoRMS as IUCN spells them. Each was matched by hand with the evidence given.
+
+```{r}
+#| label: names
+
+read_csv(here("data/ranges/worms_overrides.csv")) |> transmute(IUCN = glue("*{scientific_name}*"), WoRMS = glue("*{worms_name}*"), AphiaID = worms_id, Evidence = evidence) |> kable()
+```
+
+## Decision sheet
+
+```{r}
+#| label: decisions
+
+only3 <- d3 |> filter(us3 > 0)
+tribble(
+  ~Question, ~`Rule now`, ~`What it affects`, ~Decision,
+  "Do introduced parts count in the mask?", "Yes", glue("{sum(d_parts$n_introduced > 0)} species, {sum(d_parts$n_us_introduced > 0)} in US waters"), "",
+  "Do vagrant parts count in the mask?",    "Yes", glue("{sum(d_parts$n_vagrant > 0)} species, {sum(d_parts$n_us_vagrant > 0)} in US waters"), "",
+  "Do possibly extant parts count in the mask?", "Yes", glue("{nrow(d3)} species, {nrow(only3)} in US waters"), "",
+  "Which species does WoRMS wrongly call not marine?", "All stay out", glue("{sum(con_nm$group == grp[1])} of {nrow(nm)} have sea habitat and none inland; {nrow(hit)} of all reach US waters"), "",
+  "Are the name matches right?", "Used", glue("{nrow(read_csv(here('data/ranges/worms_overrides.csv')))} species"), "") |> kable()
+dbDisconnect(con, shutdown = TRUE)
+```

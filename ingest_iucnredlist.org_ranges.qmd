@@ -256,14 +256,13 @@ stopifnot("the two rasterizers disagree" = all((second$only_here + second$only_t
 
 ```{r}
 #| label: release
+#| eval: !expr n_max == 0
 
-if (n_max == 0) {
-  rel <- range_release(cfg, sp |> select(id, key, scientific_name, authority, kingdom, class, family, level, worms_id, worms_name, match_type,
-    worms_marine = is_marine, iucn_marine, category, assessment_id, assessment_date, year_published, trend, movement, depth_upper_m, depth_lower_m,
-    eligible, reason, n_feat, n_polygon, n_point, fp), chk$checks)
-  report_table(rel$counts, caption = glue("ranges.duckdb of Red List {rl_ver}"))
-  report_table(rel$since, caption = "Species by the release in which their present range first appeared")
-} else log_warn("RANGES_TEST_N: no release written")
+rel <- range_release(cfg, sp |> select(id, key, scientific_name, authority, kingdom, class, family, level, worms_id, worms_name, match_type,
+  worms_marine = is_marine, iucn_marine, category, assessment_id, assessment_date, year_published, trend, movement, depth_upper_m, depth_lower_m,
+  eligible, reason, n_feat, n_polygon, n_point, fp), chk$checks)
+report_table(rel$counts, caption = glue("ranges.duckdb of Red List {rl_ver}"))
+report_table(rel$since, caption = "Species by the release in which their present range first appeared")
 ```
 
 What the presence, origin and season codes hold, and how much each part adds beyond the mask:
@@ -275,6 +274,10 @@ report_table(chk$checks |> mutate(presence = iucn_code_label(presence, "presence
   summarise(species = n_distinct(id), million_cells = round(sum(n_cells) / 1e6, 2), .by = c(presence, origin, seasonal, from_point, in_mask)) |> arrange(desc(species)),
   caption = "Range parts by code")
 
+# built, but with nothing in the mask: points only, or no part thought extant
+no_mask <- todo |> filter(!id %in% chk$checks$id[chk$checks$in_mask])
+report_table(no_mask |> transmute(scientific_name, class, category, n_polygon, n_point), caption = "Species with a range and no mask: no range constraint for a model")
+
 # the open question on the mask: introduced and vagrant parts are inside it today, as they always were
 om <- chk$checks |> filter(in_mask) |> summarise(all_origin = sum(n_cells), native = sum(n_cells[!origin %in% c(3, 4)]), .by = id) |> filter(native < all_origin)
 glue("{nrow(om)} species have introduced or vagrant parts in the mask; {sum(om$native == 0)} have nothing else")
@@ -284,22 +287,30 @@ glue("{nrow(om)} species have introduced or vagrant parts in the mask; {sum(om$n
 
 ```{r}
 #| label: compare
+#| eval: !expr n_max == 0 && dir_exists(glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}"))
 
 dir_old <- glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}")
-if (n_max == 0 && dir_exists(dir_old)) {
-  cmp <- ranges_compare(todo, cfg$dir_store, dir_old, workers = cfg$workers)
-  old <- read_csv(glue("{dir_old}/../model_{ds_key}.csv"))
-  report_table(tibble(
-    what = c("species built here", "species in the present ingest", "in both", "same cells (Jaccard ≥ 0.999)", "nearly (≥ 0.95)", "changed (< 0.95)", "in the present ingest and not built here"),
-    n    = c(nrow(todo), nrow(old), nrow(cmp), sum(cmp$jaccard >= 0.999), sum(cmp$jaccard >= 0.95 & cmp$jaccard < 0.999), sum(cmp$jaccard < 0.95), sum(!old$id_no %in% todo$id))),
-    caption = glue("Red List {rl_ver} against dist/dataset={ds_key} of {ver}"))
-  gone <- old |> filter(!id_no %in% todo$id) |> left_join(sp |> select(id, now = scientific_name, reason), by = c("id_no" = "id")) |>
-    mutate(reason = coalesce(reason, "id no longer in the download"))
-  report_table(count(gone, reason, sort = TRUE), caption = "Why a species of the present ingest is not built")
-  write_csv(bind_rows(gone |> transmute(id = id_no, scientific_name = sci_name, change = reason),
-                      cmp |> filter(jaccard < 0.95) |> left_join(select(sp, id, scientific_name), by = "id") |> transmute(id, scientific_name, change = "range redrawn", jaccard = round(jaccard, 4))),
-            here("data/ranges/iucn_changes.csv"), na = "")
-}
+cmp <- ranges_compare(todo, cfg$dir_store, dir_old, workers = cfg$workers)
+old <- read_csv(glue("{dir_old}/../model_{ds_key}.csv"))
+
+# IUCN gives a species a new id when its concept changes, so an id that is gone is looked for by name, then as a synonym
+sp_now <- sp |> filter(level == "species") |> select(now_id = id, now = scientific_name, eligible)
+gone <- old |> filter(!id_no %in% todo$id) |> select(id = id_no, scientific_name = sci_name) |> left_join(select(sp, id, reason), by = "id")
+same <- gone |> filter(is.na(reason)) |> inner_join(sp_now, by = c("scientific_name" = "now")) |> distinct(id, .keep_all = TRUE)
+part <- gone |> filter(is.na(reason), !id %in% same$id) |> inner_join(syn |> rename(now_id = id_no), by = c("scientific_name" = "name")) |>
+  inner_join(sp_now, by = "now_id") |> summarise(now = paste(sort(unique(now)), collapse = "; "), .by = id)
+gone <- gone |> left_join(select(same, id, now_id), by = "id") |> left_join(part, by = "id") |>
+  mutate(change = case_when(!is.na(reason) ~ reason, !is.na(now_id) ~ "same species, new IUCN id", !is.na(now) ~ "now part of another species", TRUE ~ "gone from the Red List download"))
+
+report_table(tibble(
+  what = c("species built here", "species in the present ingest", "in both, by id", "same cells (Jaccard ≥ 0.999)", "nearly (≥ 0.95)", "changed (< 0.95)", "  of them assessed again since 2025", "ids of the present ingest not built here"),
+  n    = c(nrow(todo), nrow(old), nrow(cmp), sum(cmp$jaccard >= 0.999), sum(cmp$jaccard >= 0.95 & cmp$jaccard < 0.999), sum(cmp$jaccard < 0.95),
+           sum(sp$year_published[match(cmp$id[cmp$jaccard < 0.95], sp$id)] >= 2025), nrow(gone))),
+  caption = glue("Red List {rl_ver} against dist/dataset={ds_key} of {ver}"))
+report_table(count(gone, change, sort = TRUE), caption = "What became of the ids that are not built")
+write_csv(bind_rows(gone |> select(id, scientific_name, change, now_id, now),
+                    cmp |> filter(jaccard < 0.95) |> left_join(select(sp, id, scientific_name), by = "id") |> transmute(id, scientific_name, change = "range redrawn", jaccard = round(jaccard, 4))),
+          here("data/ranges/iucn_changes.csv"), na = "")
 ```
 
 ## Merge input of a release (off by default)
@@ -310,7 +321,7 @@ the extinction-risk score of the category, as `merge_models` reads it today.
 ```{r}
 #| label: dist
 
-range_dist(cfg, todo |> filter(category %in% c("CR", "EN", "VU", "NT", "LC", "DD")) |> transmute(
+range_dist(cfg, todo |> filter(category %in% c("CR", "EN", "VU", "NT", "LC", "DD"), id %in% chk$checks$id[chk$checks$in_mask]) |> transmute(
   id, key, id_no = id, sci_name = scientific_name, worms_id, category, class, er_score = compute_er_score(paste0("IUCN:", category)), mdl_key = mdl_key_raw(ds_key, id)),
   manifest, test = n_max > 0)
 ```
