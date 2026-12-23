@@ -1,0 +1,225 @@
+---
+title: "Review: IUCN ranges, release 2026-2"
+subtitle: "Introduced and vagrant parts, and other calls to make with Tim White"
+params:
+  zip_dir: "~/_big/msens/raw/iucnredlist.org/rng_zip"
+  res_deg: 0.25          # map and area resolution (review only, not the 0.05° scoring grid)
+  marine_only: true      # IUCN's own marine flag; the build selects by WoRMS, so counts can differ
+  max_species: 0         # 0 = all; e.g. 3 for a quick test render
+editor_options:
+  chunk_output_type: console
+---
+
+Questions for this review:
+
+1.  Should **introduced** and **vagrant** parts of a range count in the mask? They do today.
+2.  Should species that IUCN calls marine and WoRMS does not stay out? (diamondback terrapin)
+3.  Are the hand-made name matches right?
+
+```{r}
+#| label: setup
+suppressPackageStartupMessages({
+  library(sf); library(terra); library(dplyr); library(ggplot2); library(knitr) })
+sf_use_s2(FALSE)
+
+zip_dir <- path.expand(params$zip_dir)
+zips    <- list.files(zip_dir, "\\.zip$", full.names = TRUE)
+if (!length(zips)) stop("No IUCN zips in ", zip_dir, " (set params$zip_dir)")
+
+# polygon shapefiles inside each zip (point files are skipped)
+layers <- bind_rows(lapply(zips, function(z) {
+  f <- unzip(z, list = TRUE)$Name
+  f <- f[grepl("\\.shp$", f, ignore.case = TRUE) & !grepl("point", f, ignore.case = TRUE)]
+  if (!length(f)) return(NULL)
+  tibble(zip = basename(z), dsn = file.path("/vsizip", z, f),
+         layer = tools::file_path_sans_ext(basename(f))) }))
+
+origin_lbl <- c(`1` = "native", `2` = "reintroduced", `3` = "introduced", `4` = "vagrant",
+                `5` = "origin uncertain", `6` = "assisted colonisation")
+part_cols  <- c(native = "grey55", reintroduced = "#009E73", introduced = "#D55E00",
+                vagrant = "#0072B2", `origin uncertain` = "#CC79A7",
+                `assisted colonisation` = "#E69F00")
+```
+
+## Which species have these parts
+
+Attributes only are read first. Extant, probably extant and possibly extant
+polygons (`presence` 1 to 3) are kept, as in the ingest.
+
+```{r}
+#| label: attributes
+read_attr <- function(dsn, layer) {
+  a <- st_read(dsn, query = sprintf('SELECT * FROM "%s"', layer), quiet = TRUE,
+               int64_as_string = FALSE) |> st_drop_geometry()
+  names(a) <- tolower(names(a))
+  if (!"sci_name" %in% names(a) && "binomial" %in% names(a)) a$sci_name <- a$binomial
+  if (!"marine" %in% names(a)) a$marine <- NA_character_
+  a |> transmute(id_no = as.integer(id_no), sci_name = as.character(sci_name),
+                 presence = as.integer(presence), origin = as.integer(origin),
+                 marine = tolower(as.character(marine))) }
+
+# read with an OGR query that skips geometry, so large groups stay small in memory
+read_attr_fast <- function(dsn, layer) {
+  q <- sprintf('SELECT * FROM "%s"', layer)
+  a <- tryCatch({
+    tmp <- tempfile(fileext = ".csv")
+    gdal_utils("vectortranslate", dsn, tmp, options = c("-f", "CSV", "-sql", q), quiet = TRUE)
+    x <- read.csv(tmp); unlink(tmp)
+    names(x) <- tolower(names(x))
+    if (!"sci_name" %in% names(x) && "binomial" %in% names(x)) x$sci_name <- x$binomial
+    if (!"marine" %in% names(x)) x$marine <- NA
+    x |> transmute(id_no = as.integer(id_no), sci_name = as.character(sci_name),
+                   presence = as.integer(presence), origin = as.integer(origin),
+                   marine = tolower(as.character(marine))) },
+    error = function(e) read_attr(dsn, layer))
+  a$dsn <- dsn; a$layer <- layer
+  a }
+
+attrs <- bind_rows(Map(read_attr_fast, layers$dsn, layers$layer)) |>
+  filter(presence %in% 1:3)
+if (params$marine_only) attrs <- filter(attrs, marine %in% c("true", "1", "t"))
+
+spp <- attrs |>
+  group_by(id_no, sci_name) |>
+  summarise(has_introduced = any(origin == 3), has_vagrant = any(origin == 4),
+            .groups = "drop") |>
+  filter(has_introduced | has_vagrant) |>
+  arrange(sci_name)
+if (params$max_species > 0) spp <- head(spp, params$max_species)
+```
+
+`r sum(spp$has_introduced)` species have introduced parts and
+`r sum(spp$has_vagrant)` have vagrant parts.
+
+## What each part adds
+
+"Removed" is the share of the mapped area that would drop out if introduced and
+vagrant parts no longer counted. Cells also covered by another part are kept.
+
+```{r}
+#| label: areas
+read_sp <- function(id) {
+  l <- distinct(filter(attrs, id_no == id), dsn, layer)
+  g <- bind_rows(Map(function(dsn, layer) {
+    x <- st_read(dsn, quiet = TRUE, query = sprintf(
+      'SELECT * FROM "%s" WHERE id_no = %d AND presence IN (1,2,3)', layer, id))
+    names(x)[names(x) != attr(x, "sf_column")] <-
+      tolower(names(x)[names(x) != attr(x, "sf_column")])
+    st_geometry(x) <- "geometry"
+    select(st_zm(x), origin) }, l$dsn, l$layer))
+  st_make_valid(g) }
+
+grid <- rast(res = params$res_deg, crs = "EPSG:4326")
+
+sp_cells <- function(id) {
+  g <- read_sp(id)
+  bind_rows(lapply(sort(unique(g$origin)), function(o) {
+    r <- rasterize(vect(g[g$origin == o, ]), grid, touches = TRUE)
+    cell <- cells(r)
+    if (!length(cell)) return(NULL)
+    xy <- xyFromCell(grid, cell)
+    tibble(cell = cell, x = xy[, 1], y = xy[, 2],
+           part = unname(origin_lbl[as.character(o)])) }))
+}
+
+cell_km2 <- function(y) (params$res_deg * 111.32)^2 * cos(y * pi / 180)
+
+res <- lapply(spp$id_no, sp_cells)
+removable <- c("introduced", "vagrant")
+
+stats <- bind_rows(Map(function(id, d) {
+  all  <- distinct(d, cell, y)
+  keep <- distinct(filter(d, !part %in% removable), cell)
+  lost <- filter(all, !cell %in% keep$cell)
+  tibble(id_no = id, total_km2 = sum(cell_km2(all$y)), removed_km2 = sum(cell_km2(lost$y)))
+}, spp$id_no, res))
+
+tbl <- spp |>
+  left_join(stats, by = "id_no") |>
+  mutate(removed_pct = round(100 * removed_km2 / total_km2, 1)) |>
+  arrange(desc(removed_pct))
+
+tbl |>
+  transmute(Species = sprintf("*%s*", sci_name),
+            Introduced = ifelse(has_introduced, "yes", ""),
+            Vagrant = ifelse(has_vagrant, "yes", ""),
+            `Removed (%)` = removed_pct,
+            `Removed (km²)` = format(round(removed_km2), big.mark = ",")) |>
+  kable(align = "lccrr")
+
+# sheet to fill in during the review (kept if it already exists, so calls are not lost)
+out_csv <- "data/review/iucn_parts_review.csv"
+dir.create(dirname(out_csv), recursive = TRUE, showWarnings = FALSE)
+if (!file.exists(out_csv))
+  tbl |> mutate(decision = "", note = "") |> write.csv(out_csv, row.names = FALSE)
+```
+
+Record calls in `data/review/iucn_parts_review.csv`.
+
+## Species maps
+
+Largest removed share first. Orange and blue are the parts in question.
+
+```{r}
+#| label: maps
+#| results: asis
+#| fig-width: 9
+#| fig-height: 4.5
+world <- map_data("world")
+
+map_species <- function(d, title) {
+  # centre on the Pacific when that makes the range narrower (antimeridian)
+  shift  <- diff(range(d$x %% 360)) < diff(range(d$x))
+  w <- world
+  if (shift) { d$x <- d$x %% 360; w <- map_data("world2") }
+  # parts in question are drawn last, on top
+  d <- d[order(d$part %in% removable), ]
+  xl <- range(d$x) + c(-8, 8); yl <- range(d$y) + c(-8, 8)
+  ggplot() +
+    geom_polygon(data = w, aes(long, lat, group = group), fill = "grey90", colour = "grey70",
+                 linewidth = 0.1) +
+    geom_tile(data = d, aes(x, y, fill = part), width = params$res_deg,
+              height = params$res_deg) +
+    scale_fill_manual(values = part_cols, name = NULL) +
+    coord_quickmap(xlim = xl, ylim = yl) +
+    labs(title = title, x = NULL, y = NULL) +
+    theme_minimal() + theme(legend.position = "bottom")
+}
+
+for (i in seq_len(nrow(tbl))) {
+  d <- res[[match(tbl$id_no[i], spp$id_no)]]
+  cat(sprintf("\n\n### *%s* (%.1f%% removed) {.unnumbered}\n\n", tbl$sci_name[i],
+              tbl$removed_pct[i]))
+  print(map_species(d, sprintf("%s (IUCN %d)", tbl$sci_name[i], tbl$id_no[i])))
+  cat("\n\n")
+}
+```
+
+## Marine by IUCN, not by WoRMS
+
+About 340 species, mostly brackish, are left out by the WoRMS rule. The
+diamondback terrapin of US saltmarshes is the example to discuss.
+
+```{r}
+#| label: terrapin
+#| results: asis
+terr <- bind_rows(Map(read_attr_fast, layers$dsn, layers$layer)) |>
+  filter(sci_name == "Malaclemys terrapin", presence %in% 1:3)
+if (nrow(terr)) {
+  attrs <- bind_rows(attrs, terr)
+  print(map_species(sp_cells(terr$id_no[1]), "Malaclemys terrapin"))
+} else cat("*Malaclemys terrapin* is not in these zips.")
+```
+
+## Name matches made by hand
+
+```{r}
+#| label: overrides
+#| results: asis
+f <- "data/ranges/worms_overrides.csv"
+if (file.exists(f)) print(kable(read.csv(f))) else
+  cat("`", f, "` is not in this checkout: render where the range build ran.", sep = "")
+```
+
+Two near names stay unmatched as different species: *Okamejei picta* is not
+*O. pita*, and *Stolephorus bengalensis* is not *S. baganensis*.
