@@ -268,7 +268,7 @@ only under `PROMOTE_LATEST=1` — without rebuilding or re-pushing any manifest;
 registered), `TURTLE_SUIT_MIN` / `TURTLE_FILL` / `COVERAGE_FLOOR` / `REDO_BUILD=1` / `BUILD_REFERENCE=1`
 (`build_v7b`), `BACKFILL_NO_STAC=1` / `BACKFILL_NO_RELOAD=1` / `BACKFILL_NO_INDEX=1` (backfill opt-outs),
 `STAC_ALIAS_PUSH=1` (`libs/stac_alias.R`, called where the root STAC catalog was just deployed — `backfill_versions`, `release_marine-atlas` `deploy`: without it a lagging alias at `marinesensitivity.org/stac/catalog.json` is only a WARN naming the missing children; with it the alias is committed + pushed to the `MarineSensitivity.github.io` `main` and verified live, refusing a checkout that is missing, off `main` or has other staged changes),
-`URL_AUDIT_ALLOW=<regex>[,<regex>…]` (`libs/url_gate.R`, the publish gate in `stage_publish`, `build_app_bundle`, `publish_native`, `publish_stac_api`, `backfill_versions`: bulk files — `.tif .pmtiles .parquet …` — must be fetched from the object store, never a VM host, so any `vm_bulk` URL stops the render; this logged-at-WARN escape hatch lets URLs matching a regex through, default none),
+`URL_AUDIT_ALLOW=<regex>[,<regex>…]` (`libs/url_gate.R`, the publish gate in `build_app_bundle`, `publish_native`, `publish_stac_api`, `backfill_versions`: bulk files — `.tif .pmtiles .parquet …` — must be fetched from the object store, never a VM host, so any `vm_bulk` URL stops the render; this logged-at-WARN escape hatch lets URLs matching a regex through, default none),
 `NATIVE_NO_S3=1` / `NATIVE_TEST_N=<n>` / `NATIVE_LEGACY_OK=1` / `REDO_KEYS=1` / `NATIVE_NO_VERIFY=1` / `NATIVE_CATALOG=<assets.parquet>` (`publish_native`: dry run; first n keys per class, which also forces the dry run; let the store gate WARN rather than stop on the pre-store copies v8/v9 still carry under `{ver}/native/` until the M6 prune; recompute the cached content hashes; skip the decode check of new COGs; read the catalog from a file),
 `NATIVE_PRIOR_FROM=<parent>` (`publish_native`, a version `bootstrap_version` cloned from the parent with its ingests VERIFIED: the parent's PUBLISHED `native_asset` is the registry prior while the version is unpublished — the local table a bootstrap clones is the parent's pre-store copy, whose vector `model` rows name the pruned `{parent}/native/vec_grid/` files — and its classes for the cloned ingests (`bl`, `rng_*`, `ch_*`, `ca_nmfs`: PMTiles + vec_grid COGs, keyed by the unchanged source geometry) join the prior wherever it lacks them, so a `NATIVE_SKIP_PMTILES` run carries them whole (v11 from v10: 7 classes, 13,506 rows a first run had published without); when the MERGE too is a verified clone it is also the source of the `ms_merge` `model` pointers for taxa the build has no surface for: v10 carries v8's 192 multi-AquaMaps taxa that `dist_merged` scores but `dist_merged_global` lacks), `BACKFILL_NATIVE_FROM=<parent>` (`backfill_versions`: a patch release's `native_asset` = its parent's published table with only the `model` rows re-pointed, `msens::native_asset_carry_forward()`; v7c from v7), the `catalog` chunk of `backfill_versions` / `publish_score_cogs` (`libs/asset_catalog.R`, no flag: every release that uploads COGs catalogs the `cog/{grid}/` objects its `model_asset` / `score_cog` point at — rows from the files in `backfill_cogs/` / `score_cogs/` else downloaded, `first_ver` = the release, `assets.parquet` pushed and every pointer asserted catalogued; idempotent; under `BACKFILL_NO_S3=1` / `SCORE_COGS_NO_S3=1` it only logs `would catalog N`), `BUILD_MEMORY_GB` / `BUILD_THREADS` (`libs/duckdb_budget.R`), `SRV_MIN_AVAIL_MB` (`srv_render.sh` watchdog).
 
@@ -446,16 +446,35 @@ on `mdl_key` (`msens::mdl_key_raw()` / `mdl_key_merged()`). Values live in a `va
 
 ### Release + serving
 
-- **`release_marine-atlas.qmd`** publishes Parquet to S3 (`msens::attach_atlas()` reads it back;
-  the dotted bucket `oceanmetrics.io-public` needs **path-style** addressing + the `aws` extension
-  for globs). The **serving surface** is `serve/model_cell/mdl_id=*/data_0.parquet` — Hive-**partitioned
+- **`release_marine-atlas.qmd`** publishes Parquet to the store (R2; `msens::attach_atlas()` reads it back
+  over HTTPS from the storage host, with `model_cell` as a view over the release's file list, because
+  httpfs cannot glob over HTTPS). The **serving surface** is `serve/model_cell/mdl_id=*/data_0.parquet` — Hive-**partitioned
   by the dense `mdl_id`**, so a titiler tile reads exactly one partition as a point read. (It was
   once a single file sorted by `mdl_key`; the release now syncs with `--delete` to prune that.)
 - **Serving = a tiny view-only DuckDB** (`serve.duckdb`, KB) whose `model_cell` is a VIEW over the
-  S3 Parquet — never a multi-GB DB. `titiler-v8` (parallel to v7) reads it; the factory
+  published Parquet — never a multi-GB DB. `titiler-v8` (parallel to v7) reads it; the factory
   (`../server/titiler/factory.py`) is env-driven and its SQL validator blocks `read_parquet` in
   *client* SQL, so the client sends `SELECT cell_id, val AS value FROM model_cell WHERE mdl_key='…'`.
 - **STAC** via `msens::stac_build(version="v8")`. Deploy is gated behind `RELEASE_DEPLOY=1`.
+- **Every write to the public bucket goes through `libs/om_publish.R`** (`om_publish()`, a wrapper of the Ocean
+  Metrics publisher `om-publish.sh`: never a delete, dry run unless `really = TRUE`, content types from the
+  extension, exit 3 rather than overwrite a content-hash-named key with other bytes; R2 migration decision 1,
+  2026-11-13). **R2 is the store (2026-12); the AWS bucket `oceanmetrics.io-public` is retired.** The one switch is
+  `OM_STORE=r2` in the environment of a render: every `om_publish()` then passes `--only-r2` and the S3 leg is
+  skipped, with no AWS credential asked for. Unset, a publish still writes R2 then S3 (the default is Ben's to
+  flip); `Rscript scripts/check_om_store.R` shows both modes as dry runs.
+- **Nothing in executed code names the AWS bucket or calls `aws`.** The published atlas is READ from the storage
+  host `https://storage.oceanmetrics.io` (a Cloudflare Worker over R2; `libs/paths.R` `store_base`, `atlas_http`),
+  LISTED through `msens::storage_list()` (the host's JSON listing, or `rclone lsf` of the R2 remote where the
+  wrapper exists), and DELETED from only through `libs/store_delete.R` (`rclone delete` on the R2 remote, dry run
+  by default; `scripts/store_gc.R` and `scripts/prune_legacy_native.R`, Ben's go). `s3_atlas` in `libs/paths.R` is
+  a key root spelled as an `s3://` URI of the R2 bucket, never an address to read. `Rscript scripts/check_no_s3.R`
+  fails on any new line that names the retired bucket, an `amazonaws.com` host or the AWS CLI; its allow-list
+  (OBIS open data, the migration's one-off tools, the parity gate) says why each exception stays and when it goes.
+  `Rscript scripts/test_r2_only.R` asserts the switch, the delete rules, the server pull and the repoint rewrites
+  on fixtures. `repoint_storage_host.qmd` moved each release's manifest, bundle and pointer tables to the storage
+  host; `repoint_leftovers.qmd` does the same for the objects it missed (`score_cog.parquet`, `cog_3857.parquet`,
+  the published `serve.duckdb`, the static `stac/` tree).
 
 ### One app, every version (2026-08)
 
@@ -536,8 +555,9 @@ idempotent and keeps children in release order, `v7 v7b v8 v9`) and reading it b
 (`libs/app_reload.R` — public `:3838` AND preview `:3839`; three notebooks touched only the public
 `restart.txt`, so v7b's review-host app answered 500 until `DEPLOY_APPS=1` happened to run).
 `scripts/backfill_all.sh` then refreshes the **storage index** once per run (`index` stage; also after
-`all` and `manifest`). A RESTRICTED release gets no index pages by design — they appear when it becomes
-public. Opt-outs: `BACKFILL_NO_STAC=1`, `BACKFILL_NO_RELOAD=1`, `BACKFILL_NO_INDEX=1`. `VAR=value`
+`all` and `manifest`). The browsable index pages are retired (2026-11-13): the storage host `storage.oceanmetrics.io`, a Cloudflare
+Worker over R2, lists a folder itself (HTML, or JSON with `Accept: application/json`), restricted prefixes
+excepted; `publish_storage_index.qmd` is in `old/` and the `index` stage of `backfill_all.sh` does nothing. Opt-outs: `BACKFILL_NO_STAC=1`, `BACKFILL_NO_RELOAD=1`, `BACKFILL_NO_INDEX=1`. `VAR=value`
 arguments to `backfill_all.sh` are forwarded to every render (`V7_CELLMODEL_REDO=1`).
 
 Program-Area **geometry belongs to the zone-set vintage, not to a release**: the API reads

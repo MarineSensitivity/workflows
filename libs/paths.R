@@ -28,10 +28,20 @@ dir_big_v <- ifelse(is_server, dir_v, glue::glue("{dir_big}/{ver}"))
 spp_db <- glue::glue("{dir_big}/spp.duckdb")
 sdm_db <- glue::glue("{dir_big_v}/sdm.duckdb")
 
-# v8 release target: partitioned Parquet "marine atlas" on S3 (replaces the
-# single-duckdb release). DuckDB stays the working engine and attaches these
-# via httpfs (see msens::attach_atlas()).
-s3_atlas <- "s3://oceanmetrics.io-public/marine-atlas"
+# the object store, named ONCE (R2 migration; R2 is the only store from 2026-12). the published "marine
+# atlas" (partitioned Parquet, COGs, PMTiles) is READ over HTTPS from the storage host, a Cloudflare
+# Worker over the R2 bucket, and WRITTEN through om-publish (libs/om_publish.R). nothing reads or
+# writes the AWS bucket the store lived in before (`oceanmetrics.io-public`, retired):
+# scripts/check_no_s3.R fails when executed code names it.
+#   store_base  the HTTPS front door; MSENS_STORE_BASE moves it, and msens::atlas_bases()$store reads
+#               the same variable, so the notebooks and the package cannot disagree
+#   atlas_http  the atlas root on it: {atlas_http}/{ver}/tables/zone.parquet
+#   s3_atlas    the atlas root as an s3:// URI of the R2 bucket (its S3-compatible API). in this repo
+#               it is a KEY ROOT: om_prefix() strips it to `marine-atlas/...` for the publisher, and
+#               msens::store_http() maps it to atlas_http. no reader opens it.
+store_base  <- sub("/+$", "", Sys.getenv("MSENS_STORE_BASE", "https://storage.oceanmetrics.io"))
+atlas_http  <- paste0(store_base, "/marine-atlas")
+s3_atlas    <- "s3://oceanmetrics-io-public-enam/marine-atlas"
 dir_atlas_v <- glue::glue("{s3_atlas}/{ver}")
 
 # Bio-Oracle v3 global environmental raster (0.05 deg, 12 layers) — the source
@@ -69,7 +79,7 @@ cce_gdb <- Sys.getenv("CCE_GDB", unset = glue::glue(
 # when the folder is absent -- the published location after the monthly job (first run 2026-11-01).
 obis_h3_dir     <- ifelse(is_server, "/share/data/obis/obis-h3", "~/_big/obis/obis-h3")
 obis_h3_release <- Sys.getenv("OBIS_H3_RELEASE", "v20261012")   # the release every v11 record count comes from
-obis_h3_url     <- "https://s3.us-east-1.amazonaws.com/oceanmetrics.io-public/obis-h3"
+obis_h3_url     <- paste0(store_base, "/obis-h3")                 # the storage host (R2), not the retired AWS bucket
 
 # AquaMaps source db + precomputed bilinear weight table (HCAF 0.5 deg -> 0.05 deg
 # cells; built once by ingest_aquamaps.qmd, shared across versions on this grid).

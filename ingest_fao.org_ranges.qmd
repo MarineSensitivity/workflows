@@ -1,0 +1,175 @@
+---
+title: "Ingest FAO species distribution maps where IUCN has none"
+msens:
+  target_name: ingest_rng_fao
+  workflow_type: ingest
+  dependency: [build_cell_grid, ingest_rng_iucn]
+  output: data/manifests/ingest_rng_fao.json
+  dataset: {ds_key: rng_fao, response_type: range, source_authority: FAO, temporal_interval: static, native_format: vector}
+editor_options:
+  chunk_output_type: console
+---
+
+Some of the best known marine species have no range at IUCN: **Atlantic cod**, haddock and Pacific cod among them, whose
+global assessments predate the map requirement or do not exist. The FAO [Aquatic Species Distribution
+Maps](https://www.fao.org/fishery/geonetwork?uuid=fao-species-map-cod) cover some 900 commercial species, drawn
+from the FAO Catalogues of Species, and are open: **CC BY 4.0**, so unlike the IUCN ranges they may be published.
+
+This notebook takes the FAO map of every marine species (WoRMS `isMarine`) that has **no IUCN range** in the current
+release, and builds the same checked files as the other range ingests. FAO maps are coarser than IUCN's: drawn from depth
+zones and FAO areas, not from records. They are used only **where IUCN has no range**, as a dataset of their own
+(`rng_fao`), so that every model constrained by one can say so (Ben, 2026-12-23; first release v12).
+
+FAO's one code is `PRESENCE`: 1 is where the species is certain to occur, 2 where it is uncertain. They are written in the
+IUCN vocabulary so that one reader serves all: Extant and Presence Uncertain; origin Native; Resident.
+
+## Design
+
+```{mermaid}
+%%| label: fig-design
+%%| fig-cap: "FAO maps → checked files for the species IUCN does not map"
+flowchart LR
+  cap["FAO WFS<br/>list of maps"] --> m["match to WoRMS"] --> gap{"marine and<br/>no IUCN range?"}
+  iu[("rng_iucn<br/>species.parquet")] --> gap
+  gap -->|yes| dl["download, one file each"] --> g["one GeoPackage"] --> b["ranges_build()"] --> gt{"gates"} --> db[("ranges.duckdb<br/>species.parquet")]
+```
+
+## Setup
+
+```{r}
+#| label: setup
+
+librarian::shelf(arrow, DBI, dplyr, duckdb, fs, glue, here, httr2, logger, purrr, readr, sf, stringr, tibble, tidyr, xml2, MarineSensitivity/msens, quiet = T)
+source(here("libs/paths.R"))
+source(here("libs/ranges.R"))
+options(readr.show_col_types = F, scipen = 9)
+stopifnot("this notebook needs msens 0.74.0" = packageVersion("msens") >= "0.74.0")
+
+ds_key  <- "rng_fao"
+wfs     <- "https://www.fao.org/fishery/geoserver/species/ows"
+fao_ver <- Sys.getenv("FAO_RELEASE", unset = {      # the day the maps were taken: FAO publishes no version. FAO_RELEASE=<today> takes them again
+  v <- dir_ls(path_expand(glue("{dir_raw}/fao.org/species_dist")), type = "directory", fail = FALSE) |> path_file()
+  if (length(v)) max(v) else as.character(Sys.Date()) })
+dir_fao <- path_expand(glue("{dir_raw}/fao.org/species_dist/{fao_ver}"))
+dir_create(dir_fao)
+cfg     <- range_setup(ds_key, fao_ver)
+```
+
+## The maps FAO offers, matched to WoRMS
+
+```{r}
+#| label: list
+
+cap <- path(dir_fao, "capabilities.xml")
+if (!file_exists(cap)) request(wfs) |> req_url_query(service = "WFS", version = "1.0.0", request = "GetCapabilities") |> req_retry(max_tries = 4) |> req_timeout(120) |> req_perform(path = cap)
+ft  <- read_xml(cap) |> xml_ns_strip() |> xml_find_all("//FeatureType")
+fao <- tibble(layer = xml_text(xml_find_first(ft, "Name")), title = xml_text(xml_find_first(ft, "Title"))) |>
+  filter(str_detect(layer, "SPECIES_DIST_")) |>
+  mutate(code = str_extract(layer, "[^_]+$"), scientific_name = title |> str_remove("^FAO aquatic species distribution map of ") |> str_remove("\\s*\\(.*$") |> str_squish()) |>
+  arrange(code) |> mutate(row = row_number())
+
+con_spp <- dbConnect(duckdb(), dbdir = path_expand(spp_db), read_only = TRUE)
+worms   <- dbGetQuery(con_spp, "SELECT taxonID, acceptedNameUsageID, scientificName, taxonomicStatus, kingdom, family, genus, isMarine FROM worms")
+dbDisconnect(con_spp, shutdown = TRUE)
+flag <- worms |> filter(taxonomicStatus == "accepted") |> distinct(worms_id = taxonID, is_marine = isMarine)
+tx   <- fao |> transmute(id_no = row, scientific_name, kingdom = NA_character_, family = NA_character_)
+m1   <- iucn_match_worms(tx, worms) |> left_join(flag, by = "worms_id")
+left <- tx |> filter(id_no %in% m1$id_no[is.na(m1$worms_id)])
+m2   <- worms_pick(worms_lookup(left$scientific_name, here("data/ranges/worms_lookup.csv"), ask = Sys.getenv("WORMS_ASK", "1") == "1"), left) |>
+  inner_join(select(left, id_no, scientific_name), by = "scientific_name")
+fao  <- fao |> left_join(bind_rows(m2, filter(m1, !id_no %in% m2$id_no)) |> select(row = id_no, worms_id, worms_name, match_type, is_marine), by = "row")
+
+iu   <- dir_ls(path_expand(glue("{dir_derived}/ranges/rng_iucn")), regexp = "/[0-9]{4}-[0-9]$") |> max() |> path("species.parquet") |> read_parquet()
+have <- iu |> filter(eligible) |> pull(worms_id)
+fao  <- fao |> mutate(reason = case_when(
+    is.na(worms_id) ~ "not found in WoRMS", !worms_is_marine_ok(is_marine) ~ "not marine in WoRMS", worms_id %in% have ~ "has an IUCN range", TRUE ~ NA),
+  eligible = is.na(reason))
+report_table(fao |> count(reason = coalesce(reason, "built: no IUCN range")) |> arrange(desc(n)), caption = glue("{nrow(fao)} FAO maps"))
+```
+
+## Download the gap fillers
+
+```{r}
+#| label: download
+
+need <- fao |> filter(eligible)
+get1 <- function(layer, code) {
+  f <- path(dir_fao, glue("{code}.geojson"))
+  if (file_exists(f)) return(f)
+  tmp <- paste0(f, ".tmp")
+  request(wfs) |> req_url_query(service = "WFS", version = "1.0.0", request = "GetFeature", typeName = layer, outputFormat = "json") |>
+    req_throttle(rate = 2) |> req_retry(max_tries = 6, is_transient = \(r) resp_status(r) %in% c(429, 500, 502, 503, 504)) |> req_timeout(180) |> req_perform(path = tmp)
+  file_move(tmp, f); f
+}
+files <- map2_chr(need$layer, need$code, get1)
+
+# one GeoPackage in the shape the engine reads: AphiaID, name and the codes in the IUCN vocabulary. Two maps of one
+# accepted species (Gadus macrocephalus as PCO and GRC) are parts of one range
+gpkg <- path(dir_fao, "species_dist.gpkg")
+x <- pmap(list(files, need$worms_id, need$worms_name, need$code), \(f, id, nm, code) {
+  d <- st_read(f, quiet = TRUE) |> st_zm()
+  if (!nrow(d)) stop("empty map: ", code)
+  st_sf(worms_id = as.integer(id), sci_name = nm, fao_code = code, geocode = d$GEOCODE, fao_presence = as.integer(d$PRESENCE), geom = st_cast(st_geometry(d), "MULTIPOLYGON")) }) |>
+  bind_rows() |> st_set_crs(4326)
+stopifnot("an FAO presence code this notebook does not know" = all(x$fao_presence %in% 1:2))
+x <- x |> mutate(presence = if_else(fao_presence == 1L, 1L, 6L), origin = 1L, seasonal = 1L)
+st_write(x, gpkg, layer = "exported", delete_dsn = TRUE, quiet = TRUE)
+idx <- ranges_index(gpkg, layer = "exported", id_col = "worms_id")
+stopifnot(sum(idx$n_feat) == nrow(x), setequal(idx$id, need$worms_id))
+glue("{nrow(idx)} species from {nrow(need)} maps")
+```
+
+## Build and gates
+
+```{r}
+#| label: build
+
+built <- ranges_build(idx, cfg$dir_store, ds_key, cfg$cellid_tif, cfg$area_tif, workers = cfg$workers)
+report_table(count(built, status), caption = "Species built in this run")
+if (any(built$status == "failed")) report_table(filter(built, status == "failed"), caption = "Failed")
+chk <- range_gates(cfg, idx, built)
+report_table(chk$summary, caption = "Checks on every species and code")
+```
+
+## The release
+
+```{r}
+#| label: release
+
+sp  <- idx |> left_join(need |> summarise(fao_code = paste(code, collapse = ","), scientific_name = first(worms_name), .by = worms_id), by = c("id" = "worms_id")) |>
+  left_join(iu |> filter(!is.na(worms_id)) |> distinct(worms_id, iucn_category = category, iucn_reason = reason), by = c("id" = "worms_id")) |> mutate(worms_id = id, eligible = TRUE, reason = NA_character_)
+sp  <- sp |> distinct(id, .keep_all = TRUE)
+rel <- range_release(cfg, sp |> select(id, key, worms_id, scientific_name, fao_code, iucn_category, iucn_reason, eligible, reason, n_feat, fp), chk$checks)
+report_table(rel$counts, caption = glue("ranges.duckdb of the FAO maps taken {fao_ver}"))
+report_table(sp |> filter(scientific_name %in% c("Gadus morhua", "Gadus macrocephalus", "Melanogrammus aeglefinus", "Callinectes sapidus", "Boreogadus saida", "Mallotus villosus")) |>
+  left_join(summarise(chk$checks, mask_cells = sum(n_cells[in_mask]), million_km2 = round(sum(area_km2[in_mask]) / 1e6, 2), .by = id), by = "id") |> select(scientific_name, fao_code, iucn_category, iucn_reason, mask_cells, million_km2),
+  caption = "Some of the gaps this fills")
+write_csv(sp |> select(worms_id, scientific_name, fao_code, iucn_category, iucn_reason), here("data/ranges/fao_gap_species.csv"), na = "")
+```
+
+## Merge input of a release (off by default)
+
+Kept apart from `rng_iucn`: a species is in one or the other, never both. The value is the extinction-risk score of its
+IUCN category where IUCN assessed the species without mapping it, and that of Least Concern otherwise.
+
+```{r}
+#| label: dist
+
+stopifnot("a species has both an IUCN and an FAO range" = !any(sp$worms_id %in% have))
+d_dist <- sp |> filter(id %in% chk$checks$id[chk$checks$in_mask], !coalesce(iucn_category, "") %in% c("EX", "EW")) |>
+  transmute(id, key, sp_id = id, sci_name = scientific_name, worms_id, fao_code, category = iucn_category,
+            er_score = compute_er_score(paste0("IUCN:", coalesce(iucn_category, "LC"))), mdl_key = mdl_key_raw(ds_key, id))
+range_dist(cfg, d_dist, here("data/manifests/ingest_rng_fao.json"))
+```
+
+## Manifest
+
+```{r}
+#| label: manifest
+
+write_manifest(here("data/manifests/ranges_rng_fao.json"), target = "ingest_rng_fao", content_hash = rel$hash,
+  stats = list(ds_key = ds_key, version = fao_ver, n_maps = nrow(fao), n_built = nrow(idx), n_cells = rel$counts$n_cell, license = "CC-BY-4.0"))
+```
+
+Citation, as FAO asks: © FAO, 2025. *Aquatic Species Distribution Maps.* In: FAO Fisheries and Aquaculture Division
+[online]. License: CC-BY 4.0.

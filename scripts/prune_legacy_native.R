@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 # prune_legacy_native.R: M6 of the asset-store plan -- delete the PRE-STORE copies of distribution files that
 # v8 and v9 carried before every release was re-pointed at the content-addressed store (2026-10-02):
-# `marine-atlas/{ver}/native/` on S3 and the file host's `/share/data/pmtiles_native/{ver}/`. DESTRUCTIVE.
+# `marine-atlas/{ver}/native/` on the store and the file host's `/share/data/pmtiles_native/{ver}/`. DESTRUCTIVE.
 #
 #   Rscript scripts/prune_legacy_native.R [--ver v8 --ver v9] [--keep gm] [--go]
 #
@@ -13,12 +13,16 @@
 #   3. `msens::store_unreferenced()` over the catalog and every release's pointers -- REPORTED, not a blocker: the
 #      store is never touched here, this is the garbage figure the plan asks to see
 # then the inventory of what would go (object counts, bytes, file counts). Without --go that is the whole run.
-# With --go: `aws s3 rm --recursive` per version (prefixes in --keep are excluded: `gm/` holds the gm density
-# COGs of `scripts/publish_gm_cogs.R`, not pre-store copies), `rm -rf` of the file-host directory over ssh, then
-# the inventory and check 2 again, and a record in data/manifests/prune_legacy_native.json.
-# Bucket versioning is on with a 30-day noncurrent expiry (M2), so the S3 half is recoverable for 30 days; the
-# file-host half is not, but every file there is a store object's twin (`native/{ds}/{hash}.pmtiles`).
-# Run 2026-10-07 with Ben's explicit go, nine days before the plan's soak date, which he accepted.
+# With --go: one `rclone delete` per version on R2 (libs/store_delete.R, the door om-publish writes through; prefixes
+# in --keep are excluded: `gm/` holds the gm density COGs of `scripts/publish_gm_cogs.R`, not pre-store copies),
+# `rm -rf` of the file-host directory over ssh, then the inventory and check 2 again, and a record in
+# data/manifests/prune_legacy_native.json. --go is REFUSED without the R2 remote. The retired AWS bucket is deleted
+# from too only with STORE_DELETE_S3=1 and OM_S3_BUCKET=<its name> (off by default, while it still exists).
+# Without --go the same delete runs as rclone's DRY RUN, so the dry run shows what would go.
+# R2 has NO object versioning: the store half is not recoverable either (the AWS bucket kept noncurrent versions for
+# 30 days); every file under {ver}/native/ is a store object's twin (`native/{ds}/{hash}.{tif|pmtiles}`).
+# Run 2026-10-07 on the AWS bucket with Ben's explicit go, nine days before the plan's soak date, which he accepted;
+# the R2 copies of those prefixes were made by the mirror before that and are what a run prunes now.
 suppressMessages({library(msens); library(arrow); library(jsonlite); library(glue)})
 
 a <- commandArgs(TRUE)
@@ -27,8 +31,11 @@ vers <- opt_all("--ver"); if (!length(vers)) vers <- c("v8", "v9")
 keep <- opt_all("--keep"); if (!length(keep) && !"--keep-none" %in% a) keep <- "gm"
 go   <- "--go" %in% a
 stopifnot(all(grepl("^v[0-9]+[a-z]?$", vers)))
-base   <- atlas_base_url()                                   # https://s3.../oceanmetrics.io-public/marine-atlas
-bucket <- "oceanmetrics.io-public"; root <- "marine-atlas"
+base   <- atlas_base_url()                                   # https://storage.oceanmetrics.io/marine-atlas
+root   <- "marine-atlas"
+source(here::here("libs/store_delete.R"))
+rdy <- store_delete_ready()
+stopifnot("the R2 remote (the rclone wrapper om-publish writes through) is missing on this machine: the inventory and the delete both need it" = isTRUE(as.logical(rdy)))
 host_dir <- function(v) file.path("", "share", "data", "pmtiles_native", v)
 tmp <- tempfile("prune_"); dir.create(tmp)
 fetch <- function(u) { f <- file.path(tmp, gsub("[^A-Za-z0-9._-]", "_", sub(base, "", u))); if (!file.exists(f)) {
@@ -62,12 +69,7 @@ say("store_unreferenced: %d of %d catalogued objects are named by no release (th
     nrow(unref), nrow(cat0))
 
 # inventory ----------------------------------------------------------------------------------------------
-s3_count <- function(prefix) {
-  out <- system2("aws", c("s3", "ls", shQuote(glue("s3://{bucket}/{root}/{prefix}")), "--recursive", "--summarize"),
-                 stdout = TRUE, stderr = TRUE)
-  n <- as.integer(sub(".*Total Objects: *", "", grep("Total Objects", out, value = TRUE)))
-  b <- as.numeric(sub(".*Total Size: *", "", grep("Total Size", out, value = TRUE)))
-  c(n = if (length(n)) n else 0L, bytes = if (length(b)) b else 0) }
+s3_count <- function(prefix) store_size(glue("{root}/{sub('/+$', '', prefix)}"))   # objects and bytes on R2 (read-only)
 host_count <- function(v) as.integer(system2("ssh", c("msens", shQuote(glue(
   "[ -d {host_dir(v)} ] && find {host_dir(v)} -type f | wc -l || echo 0"))), stdout = TRUE))
 inv <- function() do.call(rbind, lapply(vers, function(v) {
@@ -75,15 +77,19 @@ inv <- function() do.call(rbind, lapply(vers, function(v) {
   data.frame(ver = v, s3_objects = s[["n"]], s3_gb = round(s[["bytes"]] / 1e9, 1), s3_kept = k, host_files = host_count(v)) }))
 before <- inv(); print(before, row.names = FALSE)
 
-if (!go) { say("dry run: nothing deleted (add --go)"); quit(status = 0) }
+keep_ex <- if (length(keep)) paste0(keep, "/**") else NULL
+if (!go) {
+  # the same delete as --go, as rclone's dry run: it lists what would go on R2 and removes nothing
+  for (v in vers) print(store_delete(prefix = glue("{root}/{v}/native"), exclude = keep_ex, really = FALSE), row.names = FALSE)
+  say("dry run: nothing deleted (add --go)"); quit(status = 0)
+}
 
 # --go: delete -------------------------------------------------------------------------------------------
 t0 <- Sys.time()
 for (v in vers) {
-  ex <- unlist(lapply(keep, function(p) c("--exclude", shQuote(paste0(p, "/*")))))
-  rc <- system2("aws", c("s3", "rm", shQuote(glue("s3://{bucket}/{root}/{v}/native/")), "--recursive", "--only-show-errors", ex))
-  if (!identical(as.integer(rc), 0L)) stop(sprintf("aws s3 rm failed for %s", v))
-  say("deleted s3://%s/%s/%s/native/ (kept %s)", bucket, root, v, paste(keep, collapse = ", "))
+  del <- store_delete(prefix = glue("{root}/{v}/native"), exclude = keep_ex, really = TRUE)
+  print(del, row.names = FALSE)
+  say("deleted %s/%s/native/ on %s (kept %s)", root, v, paste(del$remote, collapse = " and "), paste(keep, collapse = ", "))
   rc <- system2("ssh", c("msens", shQuote(glue("rm -rf {host_dir(v)}"))))
   if (!identical(as.integer(rc), 0L)) stop(sprintf("rm -rf of %s failed", host_dir(v)))
   say("removed msens:%s", host_dir(v))

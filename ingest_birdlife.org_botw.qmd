@@ -1,5 +1,5 @@
 ---
-title: "Ingest BirdLife BOTW → global 0.05° cells (whole range)"
+title: "Ingest BirdLife BOTW ranges → checked files per species"
 msens:
   target_name: ingest_birdlife_botw
   workflow_type: ingest
@@ -10,34 +10,29 @@ editor_options:
   chunk_output_type: console
 ---
 
-Rasterize each bird species' **BirdLife BOTW** range onto the **global 0.05° cell
-grid** and write one Parquet per species, keyed by `mdl_key = "bl|{sisid}"`.
+BirdLife International's *Birds of the World* ranges, one set of files per species (`sisid`), built and checked by the
+same engine as the IUCN ranges (`msens`, `R/ranges.R`; targets and rules in `ingest_iucnredlist.org_ranges.qmd`).
 
-**Whole range, no land mask.** A bird's global home range is largely terrestrial,
-so v8 captures the **entire** distribution (land + ocean) — a departure from prior
-versions that masked to the ocean. `msens::cells_from_ranges()` (exactextractr) is
-fast and tolerant of BOTW's messy geometry (self-touching / MULTISURFACE loops),
-using extant polygons (`presence ∈ {1,2,3}`). The **val is the IUCN
-extinction-risk score** via `msens::compute_er_score("IUCN:{code}")` (never
-hard-coded; CR=50, EN=25, VU=5, NT=2, LC/DD=1) — the Red List category normalized
-to that vocabulary. How marine a range is (`pct_marine`) is a derived metric
-computed at **merge**, where the `cell` table's `is_ocean` joins cleanly for every
-dataset — not a filter here.
+The ingest until 2026-12 kept one flattened footprint per bird and dropped what BirdLife says about each part of it:
+where the bird is **resident, breeding, wintering or on passage**, whether that part is **native, introduced or
+vagrant**, and whether it is still there. Those codes are now a column of every cell and an attribute of every tile.
 
-Parallelized with `parallel::mclapply` (fork); resumable (skip species whose
-Parquet exists). `REDO_INGEST=1` rebuilds all.
+- **Whole range, no land mask.** How marine a bird is comes from the merge (`pct_marine`, family, curation), and WoRMS
+  `isMarine` is not asked: it does not hold for birds.
+- **Mask**: presence 1 to 3, any origin and season, as before (`msens::iucn_in_mask()`).
+- **Not published**: the BirdLife ranges are supplied on terms of their own; nothing here is uploaded.
 
 ## Design
 
 ```{mermaid}
 %%| label: fig-design
-%%| fig-cap: "BirdLife BOTW ranges → whole-range extinction-risk value on the global 0.05° grid"
+%%| fig-cap: "BOTW ranges → checked files per species"
 flowchart LR
-  src["BOTW gpkg<br/>all_species (presence∈1:3)"] --> chk["join BL/HBW checklist<br/>→ IUCN Red List category"]
-  chk --> er["val = compute_er_score('IUCN:code')<br/>CR50 EN25 VU5 NT2 LC/DD1"]
-  er --> ee["cells_from_ranges()<br/>exact_extract vs 0.05° cellid COG"]
-  ee --> pq[("dist/dataset=bl/{sisid}.parquet<br/>(mdl_key, cell_id, val) · V2/zstd")]
-  pq --> mf["hash_parquet → content-addressed manifest"]
+  src["BOTW_2024_2.gpkg<br/>all_species"] --> ix["ranges_index()"] --> b["ranges_build()<br/>range · cell · run · pmtiles · check"]
+  chk["BL/HBW checklist<br/>category, family"] --> sp["species table"]
+  b --> g{"gates"} --> db[("ranges.duckdb<br/>species.parquet")]
+  sp --> db
+  db -.->|"RANGES_DIST = release"| dist[("dist/dataset=bl")]
 ```
 
 ## Setup
@@ -45,137 +40,105 @@ flowchart LR
 ```{r}
 #| label: setup
 
-librarian::shelf(
-  arrow, DBI, dplyr, duckdb, fs, glue, here, jsonlite, logger, readr, RSQLite, sf,
-  terra, tibble, MarineSensitivity/msens, quiet = T)
-source(here("libs/paths.R"))   # dir_raw, dir_big_v, cellid_tif, ver
-source(here("libs/vars.R"))    # redo_ingest
-options(readr.show_col_types = F)
-# BOTW stores some ranges as curved MULTISURFACE, which GEOS's st_make_valid cannot
-# handle (it errored/hung on ~159 wide-ranging birds). Linearize curves -> MULTIPOLYGON
-# on read so cells_from_ranges can rasterize them.
-Sys.setenv(OGR_STROKE_CURVE = "TRUE")
+librarian::shelf(arrow, DBI, dplyr, duckdb, fs, ggplot2, glue, here, logger, readr, sf, stringr, tibble, tidyr, MarineSensitivity/msens, quiet = T)
+source(here("libs/paths.R"))
+source(here("libs/ranges.R"))   # range_setup(), range_release(), range_gates(), range_dist()
+options(readr.show_col_types = F, scipen = 9)
+stopifnot("this notebook needs msens 0.74.0" = packageVersion("msens") >= "0.74.0")
 
 ds_key    <- "bl"
-# prefer a fast LOCAL copy off Google Drive — per-species queries throttle badly on Drive
-botw_gpkg <- {
-  f_local <- path.expand("~/_big/msens/raw/BOTW_2024_2.gpkg")
-  if (file.exists(f_local)) f_local else glue("{dir_raw}/birdlife.org/BOTW_GPKG_2024_2/BOTW_2024_2.gpkg")
-}
-dir_dist  <- glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}")
+botw_ver  <- Sys.getenv("BOTW_RELEASE", "2024_2")
+botw_gpkg <- path_expand(glue("{dir_raw}/BOTW_{botw_ver}.gpkg"))
+if (!file_exists(botw_gpkg)) botw_gpkg <- path_expand(glue("{dir_raw}/birdlife.org/BOTW_GPKG_{botw_ver}/BOTW_{botw_ver}.gpkg"))
+stopifnot("BOTW gpkg not found" = file_exists(botw_gpkg))
+cfg       <- range_setup(ds_key, botw_ver, max_workers = 4L)   # the largest birds take 6 GB each
 manifest  <- here("data/manifests/ingest_birdlife_botw.json")
-n_workers <- max(1L, parallel::detectCores())
-dir_create(c(dir_dist, path_dir(manifest)))
+```
 
-stopifnot(
-  "run build_cell_grid.qmd first (need cellid_tif)" = file_exists(cellid_tif),
-  "BOTW gpkg not found"                             = file_exists(botw_gpkg))
+## Species
 
-# ensure sisid is indexed so the ~11k per-species queries are fast (0.03s vs a 10.9s
-# full scan of the 17,379-row all_species table — 300x)
-if (file.access(botw_gpkg, mode = 2) == 0) {  # writable copy
-  con_gpkg <- dbConnect(RSQLite::SQLite(), botw_gpkg)
-  try(dbExecute(con_gpkg, "CREATE INDEX IF NOT EXISTS idx_all_species_sisid ON all_species(sisid)"),
-      silent = TRUE)
-  dbDisconnect(con_gpkg)
+```{r}
+#| label: species
+
+idx <- ranges_index(botw_gpkg, layer = "all_species", id_col = "sisid")
+chk <- st_read(botw_gpkg, quiet = TRUE, query = "SELECT ScientificName, FamilyName, CommonName, IUCN_RedList_Category_2024 FROM main_BL_HBW_Checklist_V9") |>
+  as_tibble() |> transmute(sci_name = ScientificName, family = FamilyName, common = CommonName, iucn = toupper(trimws(IUCN_RedList_Category_2024))) |> distinct(sci_name, .keep_all = TRUE)
+sp  <- idx |> left_join(chk, by = "sci_name") |>
+  mutate(category = case_when(grepl("^CR", iucn) ~ "CR", iucn %in% c("EN", "VU", "NT", "LC", "DD", "EX", "EW") ~ iucn, TRUE ~ NA),
+         eligible = TRUE, reason = NA_character_)
+stopifnot(!anyDuplicated(sp$id), "features neither polygon nor point" = all(sp$n_other == 0))
+report_table(count(sp, category), caption = "Birds by Red List category (blank: not in the checklist, scored as LC)")
+```
+
+## Build
+
+```{r}
+#| label: build
+
+n_max <- as.integer(Sys.getenv("RANGES_TEST_N", "0"))
+todo  <- if (n_max > 0) sp |> arrange(n_bytes) |> slice(unique(round(seq(1, n(), length.out = n_max)))) else sp
+t0    <- Sys.time()
+built <- ranges_build(todo, cfg$dir_store, ds_key, cfg$cellid_tif, cfg$area_tif, workers = cfg$workers)
+log_info("{nrow(built)} birds in {round(difftime(Sys.time(), t0, units = 'mins'), 1)} min: {paste(names(table(built$status)), table(built$status), collapse = ', ')}")
+report_table(count(built, status), caption = "Birds built in this run; `kept` = unchanged since an earlier one")
+if (any(built$status == "failed")) report_table(built |> filter(status == "failed") |> left_join(select(sp, id, sci_name), by = "id"), caption = "Failed")
+```
+
+## Gates
+
+```{r}
+#| label: gates
+
+chk <- range_gates(cfg, todo, built)
+report_table(chk$summary, caption = "Checks on every bird and code combination")
+second <- range_second_engine(cfg, todo, n = 40)
+report_table(second |> summarise(birds = n(), worst_share = max((only_here + only_terra) / n_cells), cells = sum(n_cells), only_here = sum(only_here), only_terra = sum(only_terra)),
+             caption = "Cells of the same polygons by two rasterizers")
+stopifnot("the two rasterizers disagree" = all((second$only_here + second$only_terra) / second$n_cells < 0.01 | second$only_here + second$only_terra <= 4))
+```
+
+## The release
+
+```{r}
+#| label: release
+
+if (n_max == 0) {
+  rel <- range_release(cfg, sp |> select(id, key, scientific_name = sci_name, common, family, category, eligible, reason, n_feat, n_polygon, n_point, fp), chk$checks)
+  report_table(rel$counts, caption = glue("ranges.duckdb of BOTW {botw_ver}"))
 }
+report_table(chk$checks |> mutate(presence = iucn_code_label(presence, "presence"), origin = iucn_code_label(origin, "origin"), seasonal = iucn_code_label(seasonal, "seasonal")) |>
+  summarise(birds = n_distinct(id), million_cells = round(sum(n_cells) / 1e6, 1), .by = c(presence, origin, seasonal, in_mask)) |> arrange(desc(birds)), caption = "Range parts by code")
 ```
 
-## Species list + model crosswalk
-
-One model per `sisid` (extant polygons unioned at rasterize time); skip extinct
-(`EX`). IUCN category from the checklist is carried as merge metadata.
+## Against the ingest it replaces
 
 ```{r}
-#| label: model_csv
+#| label: compare
+#| eval: !expr n_max == 0
 
-a_attr <- st_read(botw_gpkg, quiet = TRUE,
-  query = "SELECT DISTINCT sisid, sci_name FROM all_species WHERE presence IN (1,2,3)")
-chk <- st_read(botw_gpkg, quiet = TRUE,
-  query = "SELECT ScientificName AS sci_name, FamilyName AS family, CommonName AS common,
-             IUCN_RedList_Category_2024 AS iucn
-             FROM main_BL_HBW_Checklist_V9") |> st_drop_geometry()
-
-# normalize the IUCN Red List category to compute_er_score()'s vocabulary
-# (CR/EN/VU/NT/LC/DD): "CR (PE)"/"CR (PEW)" -> CR; drop extinct (EX/EW); blank -> LC.
-# Value = the IUCN extinction-risk score (never hard-coded); merge may add MBTA etc.
-sp <- a_attr |> st_drop_geometry() |>
-  left_join(chk, by = "sci_name") |>
-  mutate(iucn = toupper(trimws(iucn))) |>
-  filter(is.na(iucn) | !iucn %in% c("EX", "EW")) |>
-  mutate(
-    code = case_when(
-      is.na(iucn) | iucn == ""            ~ "LC",
-      grepl("^CR", iucn)                  ~ "CR",
-      iucn %in% c("EN","VU","NT","LC","DD") ~ iucn,
-      TRUE                                ~ "LC"),
-    er_code  = paste0("IUCN:", code),
-    er_score = compute_er_score(er_code),
-    mdl_key  = mdl_key_raw(ds_key, sisid)) |>
-  arrange(sci_name)
-stopifnot(!any(duplicated(sp$sisid)))
-write_csv(sp, glue("{dir_dist}/../model_{ds_key}.csv"))
-nrow(sp)
+dir_old <- glue("{dir_big_v}/marine-atlas/dist/dataset={ds_key}")
+stopifnot("no earlier bird ingest to compare with" = dir_exists(dir_old))
+cmp <- ranges_compare(todo, cfg$dir_store, dir_old, workers = cfg$workers)
+report_table(cmp |> summarise(in_both = n(), same = sum(jaccard >= 0.999), nearly = sum(jaccard >= 0.95 & jaccard < 0.999), changed = sum(jaccard < 0.95), lowest_overlap = min(jaccard)), caption = glue("Mask cells against dist/dataset={ds_key} of {ver}"))
+report_table(cmp |> filter(jaccard < 0.999) |> arrange(jaccard) |> left_join(select(sp, id, sci_name), by = "id") |> head(20), caption = "Furthest from the present ingest (empty: every bird is the same)")
 ```
 
-## Rasterize each range → one Parquet each
+## Merge input of a release (off by default)
 
 ```{r}
-#| label: interpolate
+#| label: dist
 
-if (redo_ingest && dir_exists(dir_dist)) { dir_delete(dir_dist); dir_create(dir_dist) }
-done <- as.integer(path_ext_remove(path_file(dir_ls(dir_dist, glob = "*.parquet"))))
-todo <- sp |> filter(!sisid %in% done)
-log_info("{ds_key}: {length(done)} done; rasterizing {nrow(todo)} of {nrow(sp)} ranges on {n_workers} cores ...")
-
-one <- function(i) {
-  sisid  <- todo$sisid[i]
-  out_pq <- fs::path(dir_dist, sisid, ext = "parquet")
-  p <- tryCatch(sf::st_read(botw_gpkg, quiet = TRUE, query = sprintf(
-    "SELECT sisid, geom FROM all_species WHERE sisid = %d AND presence IN (1,2,3)", sisid)),
-    error = function(e) NULL)
-  if (is.null(p) || nrow(p) == 0) return("empty")
-  d <- tryCatch(cells_from_ranges(p, cellid_tif, value = todo$er_score[i]),
-                error = function(e) NULL)
-  if (is.null(d) || nrow(d) == 0) return("empty")
-  msens::write_atlas_parquet(
-    tibble::tibble(mdl_key = todo$mdl_key[i], cell_id = d$cell_id, val = d$val), out_pq)
-  "done"
-}
-res <- unlist(parallel::mclapply(seq_len(nrow(todo)),
-  function(i) tryCatch(one(i), error = function(e) paste0("error: ", conditionMessage(e))),
-  mc.cores = n_workers, mc.preschedule = FALSE))
-print(table(res))
+d_dist <- todo |> filter(is.na(category) | !category %in% c("EX", "EW"), id %in% chk$checks$id[chk$checks$in_mask]) |>
+  transmute(id, key, sisid = id, sci_name, family, common, iucn, code = coalesce(category, "LC"), er_code = paste0("IUCN:", code), er_score = compute_er_score(er_code), mdl_key = mdl_key_raw(ds_key, id))
+range_dist(cfg, d_dist, manifest, test = n_max > 0)
 ```
 
-## Verify
-
-```{r}
-#| label: verify
-
-pq   <- dir_ls(dir_dist, glob = "*.parquet")
-con  <- dbConnect(duckdb())
-smry <- dbGetQuery(con, glue(
-  "SELECT count(DISTINCT mdl_key) n_models, count(*) n_cells, max(val) v_max
-     FROM read_parquet('{dir_dist}/*.parquet')"))
-# order-independent content fingerprint of the on-disk surface (not the ingest run)
-h <- msens::hash_parquet(glue("{dir_dist}/*.parquet"), con)
-dbDisconnect(con, shutdown = TRUE)
-msens::report_table(smry, caption = "bl model_cell surface")
-```
-
-## Manifest (target output)
+## Manifest
 
 ```{r}
 #| label: manifest
 
-# content-addressed manifest: deterministic, no wall-clock, no machine paths ->
-# downstream targets re-run only when this surface's content actually changes
-msens::write_manifest(
-  manifest, target = "ingest_birdlife_botw", content_hash = h,
-  stats = list(ds_key = ds_key, ver = ver, n_species = nrow(sp),
-               n_models = smry$n_models, n_cells = smry$n_cells,
-               v_max = smry$v_max, n_parquet = length(pq),
-               source = path_file(botw_gpkg)),
-  force = msens::force_target("ingest_birdlife_botw"))
+if (n_max == 0) write_manifest(
+  here("data/manifests/ranges_bl.json"), target = "ranges_bl", content_hash = rel$hash,
+  stats = list(ds_key = ds_key, version = botw_ver, n_built = nrow(todo), n_cells = rel$counts$n_cell, msens = as.character(packageVersion("msens"))))
 ```

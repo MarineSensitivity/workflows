@@ -70,7 +70,6 @@ STAGES=(
   "release_s3          release_marine-atlas.qmd    RELEASE_S3_TABLES=1"
   "build_version_manifest build_version_manifest.qmd"
   "publish_stac_api    publish_stac_api.qmd"
-  "publish_storage_index publish_storage_index.qmd"
 )
 
 # a SCORING-ONLY version (v10 on the v8 base): bootstrap clones ver_prev's merge + scoring outputs and

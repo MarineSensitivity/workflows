@@ -20,7 +20,7 @@
 # object must answer HEAD 200 on the store first: the catalog never lists an object that is not there.
 catalog_sweep <- function(ver, urls, payload_hash = rep(NA_character_, length(urls)),
                           enc = rep(NA_character_, length(urls)), local_dirs = character(), do_s3 = TRUE,
-                          base = msens::atlas_base_url(), bucket_root = "s3://oceanmetrics.io-public/marine-atlas") {
+                          base = msens::atlas_base_url(), bucket_root = "marine-atlas") {
   stopifnot(grepl("^v[0-9]+[a-z]?$", ver), length(payload_hash) == length(urls), length(enc) == length(urls))
   keep <- !is.na(urls); urls <- urls[keep]; payload_hash <- payload_hash[keep]; enc <- enc[keep]
   catalog <- msens::asset_catalog_read(base)
@@ -59,9 +59,11 @@ catalog_sweep <- function(ver, urls, payload_hash = rep(NA_character_, length(ur
   catalog2 <- msens::asset_catalog_register(catalog, urls, payload_hash, enc, first_ver = ver, fetch = fetch)
   f_cat <- file.path(tmp, "assets.parquet")
   msens::asset_catalog_write(catalog2, f_cat)
-  o <- system2("aws", c("s3", "cp", shQuote(f_cat), shQuote(paste0(bucket_root, "/assets.parquet")),
-                        "--content-type", "application/octet-stream", "--only-show-errors"), stdout = TRUE, stderr = TRUE)
-  if (!is.null(attr(o, "status")) && attr(o, "status") != 0) stop(paste(o, collapse = "\n"))
+  # the one writer: om-publish (libs/om_publish.R; R2 then S3). The catalog is a MUTABLE pointer file at the atlas root
+  # (two path segments: never edge-immutable): no-cache so a reader never holds a stale catalog, a history copy first
+  source(here::here("libs/om_publish.R"))
+  om_publish(f_cat, bucket_root, really = TRUE, as = "assets.parquet",
+             cache_control = "no-cache", keep_history = TRUE, what = "assets.parquet")
   back <- msens::asset_catalog_read(base)                                   # read back what is PUBLISHED, not what was built
   stopifnot("catalog sweep: objects still missing from the published catalog" = !length(msens::asset_catalog_missing(back, urls)))
   msens::store_publish_gate(urls, back, ver)

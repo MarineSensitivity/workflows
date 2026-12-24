@@ -2,20 +2,22 @@
 # verify_asset_store.R: compare the store prefixes of the bucket with the catalog (assets.parquet) -- READ ONLY.
 #
 #   Rscript scripts/verify_asset_store.R <assets.parquet> [--prefix cog/usa05 --prefix cog/global05 --prefix native]
-#                                        [--bucket oceanmetrics.io-public] [--root marine-atlas] [--sample 200]
+#                                        [--base https://storage.oceanmetrics.io] [--root marine-atlas] [--sample 200]
 #
-# Lists each store prefix with `aws s3api list-objects-v2` (one read per prefix) and checks, BOTH ways:
+# Lists each store prefix through the storage host's JSON listing (msens::storage_list(via = "host"): anonymous,
+# a thousand objects a request, and the only listing that carries the ETag) and checks, BOTH ways:
 #   * every catalog row exists under its key, with the catalogued size and (for a single-part object) ETag == md5
 #   * nothing exists under a store prefix that the catalog does not list (an unexpected object)
 # (--write-missing FILE writes the missing keys, one per line, so a failed copy/upload can be retried for just those)
 # then HEADs a random sample of the catalog's keys anonymously over HTTPS (public readability + content type).
 # Prints a summary and exits 0 only when there is no difference; exit 1 otherwise. Never writes anything.
-suppressMessages({library(arrow); library(dplyr)})
+suppressMessages({library(arrow); library(dplyr); library(msens)})
 a <- commandArgs(TRUE)
 opt <- function(flag, default = NULL) { i <- which(a == flag); if (length(i)) a[i + 1] else default }
 many <- function(flag) { i <- which(a == flag); if (length(i)) a[i + 1] else character() }
 cat_path <- a[1]; stopifnot("usage: verify_asset_store.R <assets.parquet> [--prefix P ...]" = !is.na(cat_path) && file.exists(cat_path))
-bucket <- opt("--bucket", "oceanmetrics.io-public"); root <- opt("--root", "marine-atlas")
+base <- sub("/+$", "", opt("--base", atlas_bases()$store)); root <- opt("--root", "marine-atlas")
+stopifnot("--bucket is retired with the AWS bucket: the store is listed through --base (the storage host)" = !"--bucket" %in% a)
 prefixes <- many("--prefix"); if (!length(prefixes)) prefixes <- c("cog/usa05", "cog/global05", "native")
 n_sample <- as.integer(opt("--sample", "200"))
 write_missing <- opt("--write-missing")        # optional: write the catalog keys missing from the bucket here, one per line (a retry list)
@@ -25,10 +27,7 @@ stopifnot("catalog needs key, bytes, md5" = all(c("key", "bytes", "md5") %in% na
 cat_ <- cat_[Reduce(`|`, lapply(prefixes, function(p) startsWith(cat_$key, paste0(p, "/")))), ]
 
 list_prefix <- function(p) {
-  out <- system2("aws", c("s3api", "list-objects-v2", "--bucket", bucket, "--prefix", shQuote(sprintf("%s/%s/", root, p)),
-                          "--query", shQuote("Contents[].[Key,Size,ETag]"), "--output", "text"), stdout = TRUE, stderr = FALSE)
-  if (!length(out) || identical(trimws(out[1]), "None")) return(data.frame(key = character(), size = numeric(), etag = character()))
-  x <- read.delim(text = out, header = FALSE, sep = "\t", quote = "", col.names = c("key", "size", "etag"), stringsAsFactors = FALSE)
+  x <- storage_list(sprintf("%s/%s/", root, p), base = base, via = "host")[, c("key", "size", "etag")]
   x$key <- sub(sprintf("^%s/", root), "", x$key); x$etag <- gsub('"', "", x$etag); x
 }
 live <- do.call(rbind, lapply(prefixes, list_prefix))
@@ -53,12 +52,14 @@ show("missing", missing); show("unexpected", unexpected); show("size differs", s
 set.seed(20261001)
 smp <- cat_$key[seq_len(nrow(cat_)) %in% sample.int(nrow(cat_), min(n_sample, nrow(cat_)))]
 head1 <- function(k) {
-  h <- system2("curl", c("-sI", "-m", "20", shQuote(sprintf("https://s3.us-east-1.amazonaws.com/%s/%s/%s", bucket, root, k))), stdout = TRUE, stderr = FALSE)
-  c(code = sub("^HTTP/[0-9.]+ ([0-9]+).*$", "\\1", h[1]), type = tolower(sub("^[Cc]ontent-[Tt]ype: *", "", trimws(grep("^[Cc]ontent-[Tt]ype", h, value = TRUE)[1]))))
+  Sys.sleep(0.07)                                   # under the host's anonymous rate tier
+  h <- system2("curl", c("-sI", "-m", "20", shQuote(sprintf("%s/%s/%s", base, root, k))), stdout = TRUE, stderr = FALSE)
+  c(code = sub("^HTTP/[0-9.]+ ([0-9]+).*$", "\\1", trimws(h[1])), type = tolower(sub("^[Cc]ontent-[Tt]ype: *", "", trimws(grep("^[Cc]ontent-[Tt]ype", h, value = TRUE)[1]))))
 }
 hd <- t(vapply(smp, head1, c(code = "", type = "")))
-want_type <- ifelse(grepl("\\.tif$", smp), "image/tiff", "binary/octet-stream")
-bad_head <- smp[hd[, "code"] != "200" | hd[, "type"] != want_type]
+# a .pmtiles is application/vnd.pmtiles when om-publish wrote it and binary/octet-stream when the mirror copied it from AWS
+type_ok  <- ifelse(grepl("\\.tif$", smp), hd[, "type"] == "image/tiff", hd[, "type"] %in% c("application/vnd.pmtiles", "binary/octet-stream"))
+bad_head <- smp[hd[, "code"] != "200" | !type_ok]
 cat(sprintf("anonymous HEAD sample: %d keys | not 200 / wrong content type: %d\n", length(smp), length(bad_head)))
 show("bad HEAD", bad_head)
 

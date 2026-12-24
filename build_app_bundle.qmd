@@ -218,21 +218,18 @@ if (length(unreg_vers))
 # strict: exactly "1" is on, unset/"" is off, anything else (0/true/false/no/...)
 # STOPS the render naming the variable -- see libs/app_bundle.R::app_bundle_flag()
 app_bundle_s3 <- app_bundle_flag("APP_BUNDLE_S3")         # the FLAG (default OFF)
-# round 7 (2026-09-26 review, item 8): the same up-front check
-# backfill_versions.qmd runs (its own `has_aws`) -- presence of the CLI is
-# not the question, whether it can AUTHENTICATE is, and a credential-less
-# CLI failing at the publish step is the worst place to find out, after the
-# expensive build already ran. Only actually shells out when the flag is on
-# (a dry run with APP_BUNDLE_S3 unset never touches `aws` at all, same as
-# every other publishing check in this notebook).
-has_aws <- !app_bundle_s3 || (nzchar(Sys.which("aws")) &&
-  identical(0L, suppressWarnings(system2("aws", c("sts", "get-caller-identity"),
-                                         stdout = FALSE, stderr = FALSE))))
+# the up-front check (2026-09-26 review, item 8; R2 only, 2026-12): whether the publisher can WRITE is the
+# question, and a machine without its keys failing at the publish step is the worst place to find out, after the
+# expensive build already ran. om_publish_ready() checks the publisher, its rclone wrapper (the R2 keys) and, only
+# while S3 is still a publish target (OM_STORE unset), the AWS credential. Nothing is asked on a dry run.
+source(here::here("libs/om_publish.R"))
+pub_ready <- if (app_bundle_s3) om_publish_ready() else TRUE
+has_aws   <- isTRUE(as.logical(pub_ready))               # the name is history: "the publisher is usable here"
 if (app_bundle_s3 && !has_aws)
-  stop(paste(
-    "APP_BUNDLE_S3=1 but `aws sts get-caller-identity` failed (no `aws` CLI, or no/invalid",
-    "credentials) -- refusing to start a build this run cannot finish by pushing. Fix",
-    "credentials (or unset APP_BUNDLE_S3 for a dry run) before rendering."), call. = FALSE)
+  stop(paste0(
+    "APP_BUNDLE_S3=1 but the publisher is not usable here (", paste(attr(pub_ready, "why"), collapse = "; "),
+    ") -- refusing to start a build this run cannot finish by publishing. Fix that (or unset APP_BUNDLE_S3 ",
+    "for a dry run) before rendering."), call. = FALSE)
 do_s3       <- app_bundle_s3 && has_aws                  # push to S3 (default OFF)
 base        <- msens::atlas_base_url()
 dir_derived <- if (Sys.info()[["sysname"]] == "Linux") "/share/data/derived" else "~/_big/msens/derived"
@@ -433,7 +430,7 @@ v7):
 }
 
 # asset-store M3 (default OFF): APP_BUNDLE_NATIVE_ASSET_DIR=<dir> makes the release read its pointer table from
-# <dir>/<ver>/tables/native_asset.parquet (stage_publish.qmd's publish_stage/) instead of sdm.duckdb / serve.duckdb / the cache
+# <dir>/<ver>/tables/native_asset.parquet (old/stage_publish.qmd's publish_stage/, the 2026-10 asset-store migration) instead of sdm.duckdb / serve.duckdb / the cache
 # of the PUBLISHED tables, so the shards are built from the re-pointed registry BEFORE that table is the published one.
 # A temp view shadows the real table on this connection only; nothing in the database or on S3 changes. The store objects
 # the pointers name must already exist (the gates HEAD them), i.e. run it AFTER the M2 copies.
@@ -474,7 +471,6 @@ app_bundle_geom_keys_selftest()
 app_bundle_cell_model_selftest()
 app_bundle_head_check_selftest()
 app_bundle_head_check_retry_selftest()
-app_bundle_aws_retry_selftest()
 app_bundle_zone_taxon_check_selftest()
 app_bundle_d17_check_selftest()
 app_bundle_assert_manifest_patch_diff_selftest()
@@ -1953,13 +1949,10 @@ if (do_s3 && nrow(gate_push_block))
 #| label: push
 #| eval: !expr do_s3
 
-s3_root <- "s3://oceanmetrics.io-public/marine-atlas"
+s3_root <- s3_atlas                                 # the atlas KEY ROOT (libs/paths.R); om_prefix() strips it
 
-list_prefix <- function(prefix) {
-  out <- system2("aws", c("s3", "ls", shQuote(glue("{s3_root}/{prefix}")), "--recursive"),
-                stdout = TRUE, stderr = TRUE)
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0) character(0) else out
-}
+list_prefix <- function(prefix)   # the store listing (msens::storage_list: the host's JSON folder listing, or the R2 remote of rclone)
+  tryCatch(msens::storage_list(glue("marine-atlas/{prefix}"))$key, error = function(e) character(0))
 
 push_one <- function(b) {
   if (!isTRUE(b$ok)) return(invisible(NULL))
@@ -1982,11 +1975,9 @@ push_one <- function(b) {
       plan <- app_bundle_cell_model_plan(ver, dir_derived)
       app_bundle_assert_cell_model_keys(plan$keys, ver)          # exact shape, again, right before the write
       app_bundle_assert_prefix(plan$keys, ver, allow_cell_model = TRUE)  # whitelist, again
-      cm_out <- system2("aws", c("s3", "sync", shQuote(plan$dir),
-                                 shQuote(glue("{s3_root}/{ver}/serve/cell_model")), "--only-show-errors"),
-                        stdout = TRUE, stderr = TRUE)
-      if (!is.null(attr(cm_out, "status")) && attr(cm_out, "status") != 0)
-        stop(glue("aws s3 sync failed for {ver}/serve/cell_model/: {paste(cm_out, collapse = '\n')}"))
+      source(here::here("libs/om_publish.R"))                # the one writer: om-publish (R2 then S3)
+      om_publish(plan$dir, glue("{s3_root}/{ver}/serve/cell_model"), really = TRUE,
+                 what = glue("{ver} serve/cell_model"))
       cm_check <- app_bundle_head_check(paste0(base, "/", plan$keys))
       cm_bad   <- cm_check[is.na(cm_check$status) | cm_check$status != 200L, , drop = FALSE]
       if (nrow(cm_bad))
@@ -2027,31 +2018,27 @@ push_one <- function(b) {
   # now that it syncs FIRST) already landed.
   is_boot <- rels == "boot.json"
   stopifnot("exactly one boot.json must be in this version's written bundle" = sum(is_boot) == 1)
-  upload_order <- c(which(!is_boot), which(is_boot))
-
-  for (i in upload_order) {
+  # the one writer: om-publish (libs/om_publish.R; R2 then S3), from staging trees that mirror the keys -- JSON gzipped
+  # byte-safe under its own name (round-trip asserted, as before), everything else copied. Three calls keep the ordering
+  # guarantee above: the tables, then every JSON shard, then boot.json alone (gzip, no-cache, a history copy first).
+  # om-publish stops this function at its first failed call, so boot.json is never written unless everything under it
+  # already landed. Replaced the per-object `aws s3 cp` loop on 2026-11-13 (R2 migration, step 5).
+  source(here::here("libs/om_publish.R"))
+  stage <- fs::path(tempfile("om_stage_")); trees <- fs::path(stage, c("tables", "json", "boot")); fs::dir_create(trees)
+  on.exit(if (fs::dir_exists(stage)) fs::dir_delete(stage), add = TRUE)
+  app_pre <- glue("{s3_root}/{ver}/app")   # the deepest prefix: om-publish's S3 leg lists the destination prefix to diff
+  for (i in seq_along(files)) {
     is_json <- grepl("\\.json$", files[i])
-    src <- files[i]
-    if (is_json) {
-      gz <- tempfile(fileext = ".gz")
-      app_bundle_gzip_file(files[i], gz)                    # byte-safe, never readLines()
-      app_bundle_assert_gzip_roundtrip(gz, files[i])         # proves upload bytes == validated bytes
-      src <- gz
-    }
-    # round 7 (item 3): boot.json is a MUTABLE cache-invalidation pointer
-    # (its own bytes change what `built_at`/digests every OTHER object is
-    # keyed under), never content-addressed, so it gets `no-cache` too --
-    # the same convention `backfill_versions.qmd`/`build_version_manifest.qmd`
-    # already apply to manifest.json
-    args <- c("s3", "cp", shQuote(src), shQuote(glue("{s3_root}/{keys[i]}")),
-              if (is_json) c("--content-type", shQuote("application/json"),
-                             "--content-encoding", "gzip"),
-              if (is_boot[i]) c("--cache-control", shQuote("no-cache")))
-    out <- app_bundle_aws_retry(args)                      # a dropped connection is retried; an answer from S3 is not
-    if (!is.null(attr(out, "status")) && attr(out, "status") != 0)
-      stop(glue("aws s3 cp failed for {keys[i]}: {paste(out, collapse = '\n')}"))
-    if (is_json) unlink(src)
+    tree <- if (is_boot[i]) trees[3] else if (is_json) trees[2] else trees[1]
+    dst  <- fs::path(tree, rels[i]); fs::dir_create(fs::path_dir(dst))
+    if (is_json) { app_bundle_gzip_file(files[i], dst); app_bundle_assert_gzip_roundtrip(dst, files[i]) }
+    else fs::file_copy(files[i], dst)
   }
+  om_publish(trees[1], app_pre, really = TRUE, what = glue("{ver} app bundle tables"))
+  om_publish(trees[2], app_pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+             what = glue("{ver} app bundle JSON"))
+  om_publish(trees[3], app_pre, really = TRUE, content_encoding = "gzip", type = "json=application/json",
+             cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} boot.json"))
 
   after <- list_prefix(glue("{ver}/app/"))
   log_info("{ver}/app/ AFTER push: {length(after)} object(s) ({length(after) - length(before)} new)")
@@ -2191,12 +2178,9 @@ push_manifest_one <- function(b) {
   key <- sprintf("%s/manifest.json", ver)
   app_bundle_assert_prefix(key, ver, allow_manifest = TRUE)     # whitelist: ONLY this exact key
 
-  args <- c("s3", "cp", shQuote(b$patch_path), shQuote(glue("{s3_root}/{key}")),
-            "--content-type", shQuote("application/json"),      # plain JSON, matching the live object
-            "--cache-control", shQuote("no-cache"))
-  out <- app_bundle_aws_retry(args)
-  if (!is.null(attr(out, "status")) && attr(out, "status") != 0)
-    stop(glue("aws s3 cp failed for {key}: {paste(out, collapse = '\n')}"))
+  source(here::here("libs/om_publish.R"))                     # the one writer: om-publish (R2 then S3)
+  om_publish(b$patch_path, glue("{s3_root}/{ver}"), really = TRUE, as = "manifest.json",
+             cache_control = "no-cache", keep_history = TRUE, what = glue("{ver} manifest.json"))   # plain JSON, matching the live object
   log_info("{ver}: pushed {key} (cell_tile={st$cell_tile[1]}, cell_model_tile={st$cell_model_tile[1]})")
   invisible(key)
 }
