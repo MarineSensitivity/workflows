@@ -405,7 +405,7 @@ dist_merged/dataset=ms_merge/*.parquet  +  merge.duckdb (taxon, model_cell)
 sdm.duckdb (cell, taxon, model_cell, cell_metric, zone*, metric) + build_registry (dataset, model)
    │  release_marine-atlas.qmd
    ▼
-s3://oceanmetrics.io-public/marine-atlas/v8/ {tables/, dist_merged/, serve/, registry/}
+https://storage.oceanmetrics.io/marine-atlas/v8/ {tables/, dist_merged/, serve/, registry/}
    │  + STAC catalog (file.marinesensitivity.org/stac/v8) + titiler-v8 serving
 ```
 
@@ -568,7 +568,7 @@ want of a file that would have been a copy).
 ### The atlas browser's `app/` bundle (2026-09, master plan D5)
 
 `build_app_bundle.qmd` publishes a second, smaller contract beside the tables above —
-`s3://oceanmetrics.io-public/marine-atlas/{ver}/app/` — that the standalone `MarineSensitivity/atlas`
+`https://storage.oceanmetrics.io/marine-atlas/{ver}/app/` — that the standalone `MarineSensitivity/atlas`
 browser app reads directly, without ever opening `sdm.duckdb`/`serve.duckdb` or touching the two
 generations' `usa05`/`global05` grid quirks itself. `msens::app_bundle_build()` (msens 0.43.0+,
 `R/app_bundle.R`) is the single normalizer: one `boot.json` + `taxa.json` + 256-way

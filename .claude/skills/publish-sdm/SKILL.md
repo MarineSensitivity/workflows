@@ -56,7 +56,7 @@ that never shipped. A restricted version mints two Cloudflare Access application
 ```r
 quarto render release_marine-atlas.qmd            # or: Rscript -e 'targets::tar_make(release_marine_atlas)'
 ```
-Produces `s3://oceanmetrics.io-public/marine-atlas/{ver}/`: `tables/` (cell, taxon, dataset, model,
+Produces `https://storage.oceanmetrics.io/marine-atlas/{ver}/` (Cloudflare R2, written only through `libs/om_publish.R`): `tables/` (cell, taxon, dataset, model,
 cell_metric, zone*, metric, native_asset, **taxon_model, listing**), `dist_merged/`, `registry/`, and
 **`serve/model_cell/`** — Hive-**partitioned by the integer `mdl_id`** (stored rows are cell_id,val) so a
 titiler tile is an exact-partition point read. The STABLE public key stays **`mdl_key`**.
@@ -76,16 +76,14 @@ changed — e.g. after a merge/crosswalk change renumbers mdl_id), `RELEASE_RAW=
 
 ## Read it back (any consumer)
 
-`con <- msens::attach_atlas(version="v8")` then `msens::atlas_tbl(con, "taxon")`. **Gotcha:** the
-dotted bucket `oceanmetrics.io-public` breaks virtual-hosted TLS → path-style required; globbing
-partitioned Parquet needs the `aws` extension + credential chain (single files read anonymously).
-`attach_atlas` encodes this.
+`con <- msens::attach_atlas(version="v8")` then `msens::atlas_tbl(con, "taxon")`. **Gotcha:** a
+single file reads over plain HTTPS with no credential, but HTTPS has no globs: list a partitioned folder with
+`msens::storage_list()` and pass the files. `attach_atlas` encodes this.
 
 ## Serving = tiny view-DB over S3 (never a multi-GB DB)
 
 `release_marine-atlas.qmd` builds `serve.duckdb` (KB): `CREATE VIEW model_cell/cell/taxon/… AS
-SELECT * FROM read_parquet('https://s3.us-east-1.amazonaws.com/…')` — explicit **path-style HTTPS**
-single-file URLs (never `s3://`, which trips the vhost-TLS bug). Adding a dataset / re-scoring never
+SELECT * FROM read_parquet('https://storage.oceanmetrics.io/marine-atlas/…')` — explicit HTTPS single-file URLs (never `s3://`). Adding a dataset / re-scoring never
 rsyncs the big data — only the S3 Parquet changes. Intra-region (EC2+bucket us-east-1): ~0.13s warm
 SQL, ~0.07s tile; if cold reads ever exceed 1–2s, fall back to a local `/share` Parquet copy.
 

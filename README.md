@@ -3,7 +3,7 @@
 Data-ingest, merge, scoring and release workflows for **MarineSensitivity v8
 ("Marine Atlas")**. Notebooks are `targets`-orchestrated (see `_targets.R`, built
 from each notebook's `msens:` YAML block) and write a partitioned-Parquet release
-to `s3://oceanmetrics.io-public/marine-atlas/`.
+to the storage host, `https://storage.oceanmetrics.io/marine-atlas/`.
 
 ## Spatial unit
 
