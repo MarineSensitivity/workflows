@@ -1,0 +1,1033 @@
+---
+title: "Occurrence records for the OBIS-SDM round: which records to trust, by how they were made"
+subtitle: "Every Darwin Core field that says how an OBIS or GBIF record was made (eDNA, telemetry, survey, collection, citizen science), tested against the IUCN ranges by record, by method and by dataset, with a filter for the points the models are fitted on"
+author: "Ben Best"
+date: "2026-12-09"
+msens:
+  target_name: explore_occurrence_qc
+  workflow_type: explore
+  dependency: [explore_range_evidence]
+  output: data/explore/occ_qc_datasets.csv
+format: html
+bibliography: explore_range_evidence.bib
+link-citations: true
+editor_options:
+  chunk_output_type: console
+---
+
+<!--
+READ-ONLY against the pipeline. Reads the caches of explore_range_evidence.qmd (grid05, truth05, taxa), the gap-fill
+universe (speciesgrids_global05.duckdb, table us) and data/explore/range_evidence_species_piece.csv.gz.
+
+SCANS over the public snapshots, anonymous, cached under {dir_big}/explore/occ_qc/ and rebuilt by REDO_EXPLORE=1:
+  obis_qc05/part_{0..f}.parquet   s3://obis-open-data/occurrence/{x}*.parquet, 16 resumable batches (about 25 min)
+  gbif_qc05.parquet               s3://gbif-open-data-us-east-1/occurrence/{OCC_QC_GBIF_SNAPSHOT}/occurrence.parquet/* (about 15 min)
+  obis_yr05/part_{0..f}.parquet, gbif_yr05.parquet   the same snapshots counted per YEAR (lighter fields; about 40 min together)
+HTTP CACHES (kept across REDO_EXPLORE=1): {dir_raw}/gbif.org/dataset/{key}.json (one per dataset, about 22,000),
+  {dir_big}/explore/occ_qc/obis_datasets.parquet, gbif_dna_datasets.parquet. OCC_QC_NO_FETCH=1 fetches nothing.
+BUILD_MEMORY_GB (12), BUILD_THREADS (8). OCC_QC_REDO_SCORED=1 rebuilds the scored tables (occ, occ_yr, occ_rule) from the cached scans;
+OCC_QC_REDO_SCAN=gbif_yr[,obis_yr,gbif,obis] rebuilds the named scans and then the scored tables.
+Outputs in data/explore/: occ_qc_datasets.csv, occ_qc_methods.csv, occ_qc_rules.csv.
+-->
+
+## Why
+
+The OBIS-SDM round fits a model per species on OBIS and GBIF records. On the 2026-12-02 call Silas Principe (OBIS)
+showed the published Atlantic cod model with records in the Pacific: they come from eDNA datasets assigned by an
+older bioinformatic pipeline, they did not hurt the fit where the species has plenty of good records, but they
+stopped OBIS from drawing an automatic mask. His advice was to remove the DNA-derived records, or at least to check
+how much area they add. This notebook asks the wider question: which Darwin Core fields say how a record was made,
+how far each kind of record strays from the expert ranges, and whether a dataset can be judged by the share of its
+records that fall outside them. Two further questions follow from the first results: whether the **year** of a
+record or the age of its dataset predicts the error, and what the **absence** records, which are nearly half of all
+records of the gap-fill species, are worth as absences.
+
+Three units are tested, because a rule can act on any of them:
+
+- the **record**, by its own fields (basis of record, quantity type, protocol, flags);
+- the **method class** of the record or of its dataset (eDNA, telemetry, visual survey, ...);
+- the **dataset**, by the share of its records far outside the ranges of the species it reports.
+
+The reference is the same as in `explore_range_evidence.qmd`: the IUCN range of the roughly 6,100 taxa that have one, on
+AquaMaps' 0.5° cells, and the pieces (FAO major area × Costello realm) the range occupies. A presence record is
+**in** when it falls on a range cell or one of its eight neighbours, **edge** when it is elsewhere in a piece the
+range occupies, **far** when it is in a marine piece the range does not occupy, and **land** when its cell has no
+marine piece. "Far" is the error that matters for the background and the mask; "edge" is mostly the coarse cell and
+the coastline; "land" is mostly diadromous and coastal species.
+
+## The fields
+
+No single Darwin Core term says "eDNA" or "telemetry". The method is spread over a core term, free text and
+extensions, and the two aggregators expose different parts of it.
+
+```{r}
+#| label: fields
+#| echo: false
+
+tibble::tribble(
+  ~`Darwin Core term`, ~`Says`, ~`OBIS snapshot`, ~`GBIF snapshot`,
+  "basisOfRecord", "HumanObservation, MachineObservation, MaterialSample, PreservedSpecimen, FossilSpecimen, LivingSpecimen, MaterialCitation", "record", "record",
+  "DNADerivedData extension", "the record was derived from a sequence (eDNA, metabarcoding, qPCR)", "dataset (API) and record (not read here)", "dataset (`dwcaExtension`, `isSequenced` API facets)",
+  "associatedSequences", "accession of the sequence behind the record", "record", "no",
+  "organismQuantityType", "what was counted: individuals, biomass, DNA sequence reads", "record", "no",
+  "samplingProtocol", "gear or method, free text or a URL", "record", "no (dataset `samplingDescription`)",
+  "identificationRemarks / identificationReferences", "how the name was assigned (BLAST, classifier, confidence)", "record (regex flag)", "no",
+  "materialSampleID", "a physical sample stands behind the record", "record", "no",
+  "occurrenceStatus", "present or absent", "record (`absence`)", "record (DETECTED / NOT_DETECTED)",
+  "type, eventType", "Event, Occurrence, sampling event class", "record", "dataset `type`",
+  "establishmentMeans, degreeOfEstablishment", "native, introduced, captive, vagrant", "record", "record (establishmentMeans)",
+  "vitality; occurrenceRemarks, eventRemarks, fieldNotes", "dead or stranded animals, captive or market specimens", "record (regex flags)", "no",
+  "identificationQualifier, identificationVerificationStatus", "cf., aff.; verified or not", "record", "no",
+  "coordinateUncertaintyInMeters, footprintWKT", "how well the place is known", "record", "record (uncertainty)",
+  "dataGeneralizations, informationWithheld", "coordinates blurred or gridded on purpose", "record", "no",
+  "samplingEffort", "an effort-based survey", "record", "no",
+  "issues / flags", "aggregator's own checks", "record (ON_LAND, depth, taxon match; `dropped`)", "record (country mismatch, zero, swapped, fuzzy taxon match)",
+  "dataset title, abstract, keywords, sampling description", "what the dataset is", "dataset (API)", "dataset (API)") |>
+  knitr::kable(caption = "Fields that say how a record was made, and where each can be read. The GBIF snapshot on S3 is the simple table: the protocol, quantity type and sequence terms are only in a full Darwin Core Archive download.")
+```
+
+## Setup
+
+```{r}
+#| label: setup
+#| message: false
+
+librarian::shelf(
+  arrow, curl, DBI, dplyr, duckdb, fs, ggplot2, glue, here, jsonlite, knitr, purrr, readr, rnaturalearth, scales, sf,
+  stringr, tibble, tidyr, quiet = TRUE)
+options(readr.show_col_types = FALSE, dplyr.summarise.inform = FALSE)
+source(here("libs/paths.R"))      # dir_big, dir_raw
+source(here("libs/vars.R"))       # .flag()
+source(here("libs/occ_qc.R"))     # oq_*: scans, dataset fetches, method rules
+
+# parameters ----
+redo      <- .flag("REDO_EXPLORE")          # rebuild everything, the two scans included (about 40 min)
+redo_scan <- setdiff(str_split(Sys.getenv("OCC_QC_REDO_SCAN"), ",")[[1]], "")   # rebuild named scans only: obis, gbif, obis_yr, gbif_yr
+stopifnot("OCC_QC_REDO_SCAN takes obis, gbif, obis_yr, gbif_yr" = all(redo_scan %in% c("obis", "gbif", "obis_yr", "gbif_yr")))
+redo_sc   <- redo || length(redo_scan) > 0 || .flag("OCC_QC_REDO_SCORED")   # rebuild the scored tables from the cached scans
+no_fetch  <- .flag("OCC_QC_NO_FETCH")
+mem_gb    <- Sys.getenv("BUILD_MEMORY_GB", "12")
+n_thr     <- Sys.getenv("BUILD_THREADS", "8")
+gbif_snap <- Sys.getenv("OCC_QC_GBIF_SNAPSHOT", "2026-12-01")
+min_range <- 0.01     # a piece is a range piece when it holds >= 1 % of the range area ...
+min_piece <- 0.02     # ... or the range covers >= 2 % of the piece (as in explore_range_evidence)
+ds_min_n  <- 30       # a dataset is judged on at least 30 scored records
+ds_thr    <- 0.20     # ... flagged when >= 20 % of them are far outside the ranges ...
+ds_ratio  <- 2        # ... and that is at least twice what its species do in every other dataset
+
+# paths ----
+dir_re  <- path_expand(glue("{dir_big}/explore/range_evidence"))
+dir_qc  <- path_expand(glue("{dir_big}/explore/occ_qc"))
+dir_gds <- path_expand(glue("{dir_raw}/gbif.org/dataset"))
+dir_tmp <- path_expand(glue("{dir_big}/tmp_explore"))
+f_sg    <- path_expand(glue("{dir_big}/speciesgrids_global05.duckdb"))
+f_tier  <- here("data/explore/range_evidence_species_piece.csv.gz")
+dir_out <- here("data/explore")
+dir_create(c(dir_qc, glue("{dir_qc}/obis_qc05"), dir_gds, dir_tmp, dir_out))
+stopifnot(
+  "caches of explore_range_evidence.qmd not found (render it first)" = all(file_exists(glue("{dir_re}/{c('grid05', 'truth05', 'taxa', 'occ05')}.parquet"))),
+  "speciesgrids_global05.duckdb not found" = file_exists(f_sg),
+  "range_evidence_species_piece.csv.gz not found" = file_exists(f_tier))
+
+con <- dbConnect(duckdb())
+for (q in c(
+  glue("SET memory_limit='{mem_gb}GB'"), glue("SET threads={n_thr}"), glue("SET temp_directory='{dir_tmp}'"),
+  "SET preserve_insertion_order=false", "INSTALL httpfs", "LOAD httpfs", "SET s3_region='us-east-1'",
+  glue("ATTACH '{f_sg}' AS sg (READ_ONLY)"))) dbExecute(con, q)
+cache <- \(name) glue("{dir_qc}/{name}.parquet")
+have  <- \(name) !redo && file_exists(cache(name))
+tbl_cache <- function(name, sql = NULL, fun = NULL, force = FALSE) {
+  if (force || !have(name)) {
+    if (!is.null(sql)) dbExecute(con, glue("COPY ({sql}) TO '{cache(name)}' (FORMAT parquet)"))
+    else write_parquet(fun(), cache(name))
+  }
+  dbExecute(con, glue("CREATE OR REPLACE VIEW {name} AS SELECT * FROM '{cache(name)}'"))
+  invisible(name)
+}
+q   <- \(sql) dbGetQuery(con, glue(sql, .envir = parent.frame())) |> as_tibble()
+pct <- \(x, d = 1) ifelse(is.na(x), "", paste0(formatC(100 * x, format = "f", digits = d), "%"))
+big <- \(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+```
+
+## Species and reference
+
+The scans read every species that either is in the US universe or has an IUCN range: the first set is what the
+filter will act on, the second is what the tests can be scored on.
+
+```{r}
+#| label: reference
+
+for (v in c("grid05", "truth05", "taxa")) dbExecute(con, glue("CREATE OR REPLACE VIEW {v} AS SELECT * FROM '{dir_re}/{v}.parquet'"))
+tbl_cache("sp", "
+  SELECT aphia, species, sp_cat, in_universe, tier, has_iucn FROM taxa
+  UNION ALL
+  SELECT aphia, species, sp_cat, TRUE, tier, has_iucn FROM sg.us WHERE aphia NOT IN (SELECT aphia FROM taxa)")
+# every name a species goes by in the two lists: the GBIF snapshot has no AphiaID, and joining on one name per
+# species misses the records filed under the other (Lophelia pertusa / Desmophyllum pertusum: 2.7 M records)
+tbl_cache("sp_names", "
+  SELECT DISTINCT aphia, species FROM (SELECT aphia, species FROM taxa UNION ALL SELECT aphia, species FROM sg.us) WHERE species IS NOT NULL")
+# one-cell dilation of the range (longitude wraps), and the pieces the range occupies
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE truth_near AS
+  WITH t AS (SELECT aphia, (idx - 1) // 720 AS r, (idx - 1) % 720 AS c FROM truth05)
+  SELECT DISTINCT aphia, (r + dr) * 720 + ((c + dc + 720) % 720) + 1 AS idx
+  FROM t, (VALUES (-1), (0), (1)) a(dr), (VALUES (-1), (0), (1)) b(dc) WHERE r + dr BETWEEN 0 AND 359")
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE truth_piece AS
+  WITH pa AS (SELECT piece, sum(area_km2) AS a_piece FROM grid05 WHERE piece IS NOT NULL GROUP BY 1),
+       tp AS (SELECT t.aphia, g.piece, sum(g.area_km2 * t.n05 / 100.0) AS a FROM truth05 t JOIN grid05 g USING (idx) WHERE g.piece IS NOT NULL GROUP BY 1, 2),
+       tt AS (SELECT aphia, sum(a) AS a_tot FROM tp GROUP BY 1)
+  SELECT tp.aphia, tp.piece FROM tp JOIN tt USING (aphia) JOIN pa USING (piece)
+  WHERE tp.a / tt.a_tot >= {min_range} OR tp.a / pa.a_piece >= {min_piece}"))
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE ref_taxa AS SELECT DISTINCT aphia FROM truth05")
+q("SELECT count(*) AS species, count(*) FILTER (in_universe) AS in_us_universe, count(*) FILTER (tier LIKE 'og tier%') AS gap_fill,
+          (SELECT count(*) FROM ref_taxa) AS with_iucn_range FROM sp") |> kable(format.args = list(big.mark = ","))
+```
+
+## The scans
+
+One pass over each snapshot, reading only the columns below and writing one row per taxon × dataset × 0.5° cell ×
+method fields. The SQL is in `libs/occ_qc.R`. The OBIS snapshot is one Parquet file per dataset; its
+`DNADerivedData` extension is a list of structs that cannot be read without pulling every sequence, so the
+dataset-level extension list of the OBIS API stands in for it and the record-level DNA evidence comes from
+`organismQuantityType`, `associatedSequences` and the identification remarks.
+
+```{r}
+#| label: scans
+
+f_sp <- cache("sp"); f_names <- cache("sp_names")
+# obis: 16 batches by the first hex digit of the dataset id, each skipped when its file exists
+for (x in c(0:9, letters[1:6])) {
+  f <- glue("{dir_qc}/obis_qc05/part_{x}.parquet")
+  if (redo || "obis" %in% redo_scan || !file_exists(f)) {
+    f_tmp <- glue("{dir_qc}/obis_qc05/part_{x}.tmp.parquet")
+    dbExecute(con, oq_obis_scan_sql(glue("'{OQ_OBIS_S3}/{x}*.parquet'"), f_sp, f_tmp))
+    file_move(f_tmp, f)
+  }
+}
+f_gbif <- cache("gbif_qc05")
+if (redo || "gbif" %in% redo_scan || !file_exists(f_gbif))
+  dbExecute(con, oq_gbif_scan_sql(glue("'{OQ_GBIF_S3}/{gbif_snap}/occurrence.parquet/*'"), f_names, f_gbif))
+dbExecute(con, glue("CREATE OR REPLACE VIEW oq AS SELECT * FROM '{dir_qc}/obis_qc05/part_*.parquet'"))
+dbExecute(con, glue("CREATE OR REPLACE VIEW gq AS SELECT * FROM '{f_gbif}'"))
+
+q("
+  SELECT 'OBIS' AS source, sum(n) AS records, sum(n) FILTER (NOT absence AND NOT dropped) AS presence, sum(n) FILTER (absence) AS absence,
+         sum(n) FILTER (dropped AND NOT absence) AS dropped_by_qc, count(DISTINCT aphia) AS species, count(DISTINCT dataset_id) AS datasets FROM oq
+  UNION ALL
+  SELECT 'GBIF', sum(n), sum(n) FILTER (occ_status = 'DETECTED'), sum(n) FILTER (occ_status = 'NOT_DETECTED'), 0, count(DISTINCT aphia), count(DISTINCT datasetkey) FROM gq") |>
+  kable(format.args = list(big.mark = ","), caption = "Records of the scanned species with coordinates. OBIS drops a record in its own quality control when it lacks essentials (`dropped`).")
+```
+
+A third of the GBIF records and a share of the OBIS records of these species are **absences**: a survey that looked
+and did not find. They are not evidence that the species lives there.
+
+## Datasets and their method
+
+Dataset descriptions come from the two APIs: every OBIS dataset (title, abstract, keywords, extensions) and the GBIF
+record of every dataset the scan met (title, description, sampling description, keywords), plus the list of GBIF
+datasets that hold sequenced records. Each dataset is classed by the ordered rules below, applied to title and
+keywords first and to the longer text second.
+
+```{r}
+#| label: datasets
+
+tbl_cache("obis_datasets", fun = \() { stopifnot("OBIS dataset list not cached and OCC_QC_NO_FETCH is set" = !no_fetch); oq_obis_datasets() })
+tbl_cache("gbif_dna_datasets", fun = \() { stopifnot("GBIF DNA dataset list not cached and OCC_QC_NO_FETCH is set" = !no_fetch); oq_gbif_dna_datasets() })
+tbl_cache("gbif_datasets", fun = \() {
+  keys <- q("SELECT DISTINCT datasetkey FROM gq WHERE datasetkey IS NOT NULL")$datasetkey
+  oq_gbif_datasets(keys, dir_gds, fetch = !no_fetch)
+})
+ds <- bind_rows(
+  # a dataset is DNA-derived as a whole when at least half of its occurrences carry the extension; a mixed dataset is left to its record fields
+  q("SELECT * FROM obis_datasets") |> mutate(src = "obis", dna_ds = dna_ext & n_dna_ext >= 0.5 * pmax(n_occ, 1)) |> oq_classify(),
+  q("SELECT d.*, coalesce(s.n_sequenced, 0) + coalesce(s.n_dna_ext, 0) > 0 AS dna_ds FROM gbif_datasets d LEFT JOIN gbif_dna_datasets s USING (dataset)") |>
+    mutate(src = "gbif") |> oq_classify()) |>
+  select(src, dataset, title, method, method_basis, ds_generalized, dna_ds, ds_type)
+dbWriteTable(con, "ds", ds, temporary = TRUE, overwrite = TRUE)
+# the protocol strings of the OBIS records, classed by the same rules
+proto <- q("SELECT protocol, sum(n) AS n FROM oq WHERE protocol IS NOT NULL GROUP BY 1") |> mutate(proto_method = oq_class(protocol))
+dbWriteTable(con, "proto", proto, temporary = TRUE, overwrite = TRUE)
+
+OQ_METHODS |> transmute(class = method, label, `matches (regular expression, first class wins)` = str_trunc(pattern, 150)) |>
+  kable(caption = "Method classes. `fossil` and `living` come from basisOfRecord alone.")
+ds |> count(src, method) |> pivot_wider(names_from = src, values_from = n, values_fill = 0) |> arrange(desc(obis + gbif)) |>
+  kable(format.args = list(big.mark = ","), caption = "Datasets by method class. OBIS: all datasets; GBIF: the datasets holding records of the scanned species.")
+```
+
+A dataset that says it is DNA-derived without publishing the extension is still classed as eDNA: OBIS holds
+`r sum(ds$src == "obis" & ds$method == "edna" & !ds$dna_ds)` such datasets (mostly MGnify metagenomes) beside the
+`r sum(ds$src == "obis" & ds$dna_ds)` that publish `DNADerivedData`.
+
+## Every record scored
+
+The two scans become one table. The method of a record is, in order: eDNA when the dataset publishes the DNA
+extension, when its own fields say so (a quantity type of reads or sequences, identification by BLAST or a
+classifier, a material sample with an associated sequence) or when it is a material sample of a GBIF dataset with
+sequenced records that is not a barcode library; `fossil` or `living` by basis of record; the class of its sampling
+protocol (OBIS); the class of its dataset; and a preserved specimen or material citation of an unclassified dataset
+falls back to `collection` or `literature`.
+
+```{r}
+#| label: scored
+
+# basisOfRecord spelled one way (OBIS carries HumanObservation, humanobservation, "Human observation", ...)
+bor_sql <- "CASE upper(regexp_replace(o.bor, '[^A-Za-z]', '', 'g'))
+  WHEN 'HUMANOBSERVATION' THEN 'HUMAN_OBSERVATION' WHEN 'MACHINEOBSERVATION' THEN 'MACHINE_OBSERVATION' WHEN 'MATERIALSAMPLE' THEN 'MATERIAL_SAMPLE'
+  WHEN 'PRESERVEDSPECIMEN' THEN 'PRESERVED_SPECIMEN' WHEN 'FOSSILSPECIMEN' THEN 'FOSSIL_SPECIMEN' WHEN 'LIVINGSPECIMEN' THEN 'LIVING_SPECIMEN'
+  WHEN 'MATERIALCITATION' THEN 'MATERIAL_CITATION' WHEN 'OCCURRENCE' THEN 'OCCURRENCE' WHEN 'OBSERVATION' THEN 'OBSERVATION'
+  ELSE 'OTHER' END"
+# the method class, the location against the range and their joins: shared with the per-year table further down
+method_sql <- "CASE WHEN u.src = 'obis' AND (coalesce(d.dna_ds, FALSE) OR u.rec_dna) THEN 'edna'
+              WHEN u.src = 'gbif' AND coalesce(d.dna_ds, FALSE) AND u.bor = 'MATERIAL_SAMPLE' AND coalesce(d.method, '') <> 'barcode_seq' THEN 'edna'
+              WHEN d.method = 'edna' THEN 'edna'
+              WHEN u.bor = 'FOSSIL_SPECIMEN' THEN 'fossil'
+              WHEN u.bor = 'LIVING_SPECIMEN' THEN 'living'
+              WHEN p.proto_method IS NOT NULL THEN p.proto_method
+              WHEN coalesce(d.method, 'unclassified') <> 'unclassified' THEN d.method
+              WHEN u.bor = 'PRESERVED_SPECIMEN' THEN 'collection'
+              WHEN u.bor = 'MATERIAL_CITATION' THEN 'literature'
+              ELSE 'unclassified' END"
+loc_sql <- "CASE WHEN r.aphia IS NULL THEN NULL WHEN tn.aphia IS NOT NULL THEN 'in' WHEN tp.aphia IS NOT NULL THEN 'edge'
+              WHEN gr.piece IS NULL THEN 'land' ELSE 'far' END"
+score_joins <- "LEFT JOIN ds d ON d.src = u.src AND d.dataset = u.dataset
+  LEFT JOIN proto p ON p.protocol = u.protocol
+  LEFT JOIN grid05 gr USING (idx)
+  LEFT JOIN ref_taxa r ON r.aphia = u.aphia
+  LEFT JOIN truth_near tn ON tn.aphia = u.aphia AND tn.idx = u.idx
+  LEFT JOIN truth_piece tp ON tp.aphia = u.aphia AND tp.piece = gr.piece"
+tbl_cache("occ", force = redo_sc, sql = glue("
+  WITH o AS (
+    SELECT 'obis' AS src, o.aphia, o.dataset_id AS dataset, {bor_sql} AS bor,
+           (NOT o.absence AND NOT o.dropped) AS presence, o.absence, o.dropped, {oq_idx05_sql('(o.ix + 0.5) / 2.0 - 180', '(o.iy + 0.5) / 2.0 - 90')} AS idx,
+           o.n, o.n_xy, o.yr_min, o.yr_max, o.unc, o.xy_half, o.est_means,
+           o.on_land, o.generalized, o.has_footprint, o.id_qualified, o.id_verif, o.rem_strand, o.rem_captive, o.vitality, o.est_degree,
+           o.has_seq, o.has_matsample, o.oqt, o.protocol, o.dc_type, o.event_type, o.id_dna, o.has_effort,
+           (regexp_matches(coalesce(o.oqt, ''), 'read|sequenc|asv|otu|amplicon|dna|copies') OR o.id_dna
+              OR (o.has_seq AND upper(regexp_replace(o.bor, '[^A-Za-z]', '', 'g')) = 'MATERIALSAMPLE')) AS rec_dna
+    FROM oq o),
+  g AS (
+    SELECT 'gbif' AS src, g.aphia, g.datasetkey AS dataset, g.bor, (g.occ_status IS DISTINCT FROM 'NOT_DETECTED') AS presence,
+           (g.occ_status = 'NOT_DETECTED') AS absence, FALSE AS dropped, {oq_idx05_sql('(g.ix + 0.5) / 2.0 - 180', '(g.iy + 0.5) / 2.0 - 90')} AS idx,
+           g.n, g.n_xy, g.yr_min, g.yr_max, g.unc, g.xy_half, g.est_means,
+           g.i_country, g.i_presumed, g.i_zero, g.i_fuzzy, g.i_geo_other, g.has_media, g.count0, FALSE AS rec_dna
+    FROM gq g),
+  u AS (SELECT * FROM o UNION ALL BY NAME SELECT * FROM g)
+  SELECT u.*, gr.piece, d.dna_ds, coalesce(d.ds_generalized, FALSE) AS ds_generalized, p.proto_method,
+         {method_sql} AS method, (r.aphia IS NOT NULL) AS is_ref, {loc_sql} AS loc
+  FROM u {score_joins}"))
+dbExecute(con, "CREATE OR REPLACE VIEW pres AS SELECT * FROM occ WHERE presence")
+dbExecute(con, "CREATE OR REPLACE VIEW refp AS SELECT * FROM occ WHERE presence AND is_ref")
+# the share columns every table below reports
+shares <- "sum(n) AS records, sum(n) FILTER (loc = 'far') / sum(n) AS far, sum(n) FILTER (loc = 'edge') / sum(n) AS edge, sum(n) FILTER (loc = 'land') / sum(n) AS land"
+show   <- \(d, ...) d |> mutate(across(any_of(c("far", "edge", "land", "expected_far")), pct), across(any_of(c("records", "datasets", "species")), big)) |> kable(align = "r", ...)
+q("SELECT src AS source, count(DISTINCT dataset) AS datasets, count(DISTINCT aphia) AS species, {shares} FROM refp GROUP BY 1 ORDER BY 1") |>
+  show(caption = "Presence records of taxa with an IUCN range, by where they fall against it.")
+```
+
+## By basis of record
+
+```{r}
+#| label: by-basis
+
+q("SELECT src AS source, coalesce(bor, '(none)') AS basisOfRecord, count(DISTINCT dataset) AS datasets, {shares} FROM refp GROUP BY 1, 2 HAVING sum(n) >= 1000 ORDER BY 1, sum(n) DESC") |>
+  show(caption = "By basis of record (values with at least 1,000 scored records). MaterialSample mixes eDNA, tissue samples and survey samples, so it cannot be the rule by itself.")
+```
+
+## By method
+
+```{r}
+#| label: by-method
+
+by_method <- q("
+  SELECT src AS source, method, count(DISTINCT dataset) AS datasets, count(DISTINCT aphia) AS species, {shares},
+         count(DISTINCT (aphia, piece)) FILTER (loc = 'far') / count(DISTINCT (aphia, piece)) FILTER (piece IS NOT NULL) AS far_pieces
+  FROM refp GROUP BY 1, 2")
+write_csv(by_method, glue("{dir_out}/occ_qc_methods.csv"))
+by_method |> arrange(source, desc(far)) |> mutate(far_pieces = pct(far_pieces)) |>
+  show(caption = "By method class, ordered by the share of records far outside the range. `far_pieces` is the share of the class's taxon x piece pairs that are outside the range pieces: what the class adds to a species' footprint.")
+```
+
+```{r}
+#| label: fig-method
+#| fig-cap: "Share of presence records far outside the IUCN range, by method class and source. Point size is the number of scored records."
+#| fig-height: 5
+
+by_method |> filter(records >= 5000) |>
+  mutate(method = reorder(method, far, FUN = max)) |>
+  ggplot(aes(far, method, colour = source, size = records)) + geom_point(alpha = 0.8) +
+  scale_x_continuous(labels = label_percent(), limits = c(0, NA)) + scale_size_area(max_size = 9, labels = label_comma()) +
+  scale_colour_manual(values = c(GBIF = "#4c78a8", OBIS = "#e45756", gbif = "#4c78a8", obis = "#e45756")) +
+  labs(x = "records far outside the range", y = NULL, colour = NULL, size = "records") + theme_minimal(base_size = 11)
+```
+
+## What the record-level fields say (OBIS)
+
+```{r}
+#| label: obis-fields
+
+fill <- q("
+  SELECT sum(n) AS n, sum(n) FILTER (has_seq) AS associatedSequences, sum(n) FILTER (has_matsample) AS materialSampleID,
+         sum(n) FILTER (oqt IS NOT NULL) AS organismQuantityType, sum(n) FILTER (protocol IS NOT NULL) AS samplingProtocol,
+         sum(n) FILTER (has_effort) AS samplingEffort, sum(n) FILTER (dc_type IS NOT NULL) AS \"type\", sum(n) FILTER (event_type IS NOT NULL) AS eventType,
+         sum(n) FILTER (est_means IS NOT NULL) AS establishmentMeans, sum(n) FILTER (est_degree IS NOT NULL) AS degreeOfEstablishment,
+         sum(n) FILTER (vitality IS NOT NULL) AS vitality, sum(n) FILTER (id_qualified) AS identificationQualifier,
+         sum(n) FILTER (id_verif IS NOT NULL) AS identificationVerificationStatus, sum(n) FILTER (unc <> 'na') AS coordinateUncertaintyInMeters,
+         sum(n) FILTER (has_footprint) AS footprintWKT, sum(n) FILTER (generalized) AS \"dataGeneralizations / informationWithheld\"
+  FROM pres WHERE src = 'obis'")
+fill |> pivot_longer(-n, names_to = "term", values_to = "filled") |> arrange(desc(filled)) |> transmute(term, share = pct(filled / n, 2), filled = big(filled)) |>
+  kable(align = "lrr", caption = "How often each field is filled in the OBIS presence records of the scanned species.")
+
+q("SELECT coalesce(oqt, '(empty)') AS organismQuantityType, count(DISTINCT dataset) AS datasets, {shares} FROM refp WHERE src = 'obis' GROUP BY 1 ORDER BY sum(n) DESC LIMIT 14") |>
+  show(caption = "organismQuantityType: the most used values.")
+q("SELECT coalesce(proto_method, CASE WHEN protocol IS NULL THEN '(empty)' ELSE '(no class)' END) AS \"samplingProtocol class\", count(DISTINCT dataset) AS datasets, {shares}
+   FROM refp WHERE src = 'obis' GROUP BY 1 ORDER BY sum(n) DESC") |>
+  show(caption = "samplingProtocol, classed by the method rules.")
+```
+
+## By flag
+
+```{r}
+#| label: by-flag
+
+flag_row <- function(label, where, src = NULL) {
+  w <- if (is.null(src)) where else glue("({where}) AND src = '{src}'")
+  q("SELECT count(DISTINCT dataset) AS datasets, {shares} FROM refp WHERE {w}") |> mutate(flag = label, source = src %||% "both", .before = 1)
+}
+flags <- bind_rows(
+  flag_row("all presence records", "TRUE"),
+  flag_row("dataset publishes DNA-derived data / sequenced records", "dna_ds"),
+  flag_row("record's own fields say DNA (quantity type, remarks, sequence)", "rec_dna", "obis"),
+  flag_row("associatedSequences filled", "has_seq", "obis"),
+  flag_row("identification qualified (cf., aff.)", "id_qualified", "obis"),
+  flag_row("remarks say stranded / dead", "rem_strand OR vitality = 'dead'", "obis"),
+  flag_row("remarks say captive / market / released", "rem_captive", "obis"),
+  flag_row("coordinates generalized (record field)", "generalized", "obis"),
+  flag_row("dataset text says gridded / generalized", "ds_generalized"),
+  flag_row("OBIS flag ON_LAND", "on_land", "obis"),
+  flag_row("coordinates on whole or half degrees", "xy_half"),
+  flag_row("uncertainty >= 100 km", "unc = 'ge100km'"),
+  flag_row("uncertainty 25-100 km", "unc = 'ge25km'"),
+  flag_row("year before 1950", "yr_max < 1950"),
+  flag_row("year missing", "yr_max IS NULL"),
+  flag_row("establishmentMeans introduced / invasive / naturalised", "regexp_matches(coalesce(est_means, ''), 'introduc|invasiv|naturali|alien|non-native')"),
+  flag_row("GBIF issue: country / coordinate mismatch", "i_country", "gbif"),
+  flag_row("GBIF issue: presumed swapped or negated coordinate", "i_presumed", "gbif"),
+  flag_row("GBIF issue: zero coordinate", "i_zero", "gbif"),
+  flag_row("GBIF issue: fuzzy taxon match", "i_fuzzy", "gbif"),
+  flag_row("GBIF individualCount = 0", "count0", "gbif")) |> filter(!is.na(records))
+flags |> show(caption = "By record flag. A flag is worth a rule when its far share stands well above the first row and it carries enough records to matter.")
+```
+
+## Year of observation
+
+Is an old record, or an old dataset, more often far outside the range, and is that stronger for DNA-derived
+records? The main scan kept only the first and last year of each taxon × dataset × cell group, which is exact for a
+fifth of the records, so a second and lighter pass over the two snapshots counts records **per year**, with the
+fields the method class needs, the absence flag and the number of sampling events and dates behind each count.
+
+```{r}
+#| label: year-scans
+
+dir_create(glue("{dir_qc}/obis_yr05"))
+for (x in c(0:9, letters[1:6])) {
+  f <- glue("{dir_qc}/obis_yr05/part_{x}.parquet")
+  if (redo || "obis_yr" %in% redo_scan || !file_exists(f)) {
+    f_tmp <- glue("{dir_qc}/obis_yr05/part_{x}.tmp.parquet")
+    dbExecute(con, oq_obis_year_sql(glue("'{OQ_OBIS_S3}/{x}*.parquet'"), f_sp, f_tmp))
+    file_move(f_tmp, f)
+  }
+}
+f_gyr <- cache("gbif_yr05")
+if (redo || "gbif_yr" %in% redo_scan || !file_exists(f_gyr)) {
+  f_tmp <- glue("{dir_qc}/gbif_yr05.tmp.parquet")
+  dbExecute(con, oq_gbif_year_sql(glue("'{OQ_GBIF_S3}/{gbif_snap}/occurrence.parquet/*'"), f_names, f_tmp))
+  file_move(f_tmp, f_gyr)
+}
+dbExecute(con, glue("CREATE OR REPLACE VIEW oy AS SELECT * FROM '{dir_qc}/obis_yr05/part_*.parquet'"))
+dbExecute(con, glue("CREATE OR REPLACE VIEW gy AS SELECT * FROM '{f_gyr}'"))
+# the same method class and location as `occ`, at taxon x dataset x cell x year
+tbl_cache("occ_yr", force = redo_sc, sql = glue("
+  WITH o AS (
+    SELECT 'obis' AS src, o.aphia, o.dataset_id AS dataset, {bor_sql} AS bor, NOT o.absence AS presence, o.absence,
+           {oq_idx05_sql('(o.ix + 0.5) / 2.0 - 180', '(o.iy + 0.5) / 2.0 - 90')} AS idx, o.yr, o.rec_dna, o.protocol, o.n, o.n_event, o.n_date
+    FROM oy o WHERE NOT o.dropped),
+  g AS (
+    SELECT 'gbif' AS src, g.aphia, g.datasetkey AS dataset, g.bor, (g.occ_status IS DISTINCT FROM 'NOT_DETECTED') AS presence,
+           (g.occ_status = 'NOT_DETECTED') AS absence, {oq_idx05_sql('(g.ix + 0.5) / 2.0 - 180', '(g.iy + 0.5) / 2.0 - 90')} AS idx,
+           g.yr, FALSE AS rec_dna, NULL::VARCHAR AS protocol, g.n, NULL::BIGINT AS n_event, g.n_date
+    FROM gy g),
+  u AS (SELECT * FROM o UNION ALL BY NAME SELECT * FROM g)
+  SELECT u.src, u.aphia, u.dataset, u.idx, u.yr, u.presence, coalesce(u.absence, FALSE) AS absence, {method_sql} AS method,
+         (r.aphia IS NOT NULL) AS is_ref, {loc_sql} AS loc, sum(u.n) AS n, sum(u.n_event) AS n_event, sum(u.n_date) AS n_date
+  FROM u {score_joins}
+  GROUP BY ALL"))
+# the two passes read the same snapshots, so their presence counts by source and method must agree: exactly for
+# GBIF (a dated snapshot), within 0.1 % for OBIS (its bucket is rewritten in place: one dataset moved by 96 records
+# between the two passes of 2026-12-09)
+chk <- q("
+  WITH a AS (SELECT src, method, sum(n) AS n FROM occ WHERE presence GROUP BY 1, 2),
+       b AS (SELECT src, method, sum(n) AS n FROM occ_yr WHERE presence GROUP BY 1, 2)
+  SELECT coalesce(a.src, b.src) AS src, coalesce(a.method, b.method) AS method, a.n AS n_main, b.n AS n_year FROM a FULL JOIN b USING (src, method)")
+stopifnot(
+  "the GBIF year pass and main pass disagree on presence records by method" = isTRUE(all(chk$n_main[chk$src == "gbif"] == chk$n_year[chk$src == "gbif"])),
+  "the OBIS year pass and main pass disagree by more than 0.1 % on presence records by method" = isTRUE(all(abs(chk$n_year / chk$n_main - 1)[chk$src == "obis"] <= 0.001)))
+
+PERIODS <- c("before 1950", "1950-1979", "1980-1999", "2000-2009", "2010-2014", "2015-2019", "2020 on", "no year")
+period_sql <- "CASE WHEN yr IS NULL THEN 'no year' WHEN yr < 1950 THEN 'before 1950' WHEN yr < 1980 THEN '1950-1979' WHEN yr < 2000 THEN '1980-1999'
+  WHEN yr < 2010 THEN '2000-2009' WHEN yr < 2015 THEN '2010-2014' WHEN yr < 2020 THEN '2015-2019' ELSE '2020 on' END"
+group_sql <- "CASE WHEN method = 'edna' THEN 'eDNA' WHEN method IN ('collection', 'literature') THEN 'collections, literature'
+  WHEN method IN ('survey_catch', 'fishery') THEN 'catch surveys, fisheries' WHEN method IN ('survey_visual', 'imagery', 'acoustic', 'stranding') THEN 'visual, imagery, acoustic'
+  WHEN method = 'telemetry' THEN 'telemetry' WHEN method = 'citizen' THEN 'citizen science' ELSE 'other' END"
+GROUPS <- c("all", "eDNA", "collections, literature", "catch surveys, fisheries", "visual, imagery, acoustic", "telemetry", "citizen science", "other")
+by_period <- q("SELECT {period_sql} AS period, {group_sql} AS grp, sum(n) AS records, coalesce(sum(n) FILTER (loc = 'far'), 0) AS n_far FROM occ_yr WHERE presence AND is_ref GROUP BY 1, 2")
+by_period <- bind_rows(by_period, by_period |> group_by(period) |> summarise(grp = "all", records = sum(records), n_far = sum(n_far))) |>
+  mutate(far = n_far / records, period = factor(period, PERIODS), grp = factor(grp, GROUPS))
+by_period |> mutate(cell = ifelse(records >= 1000, pct(far), "")) |> select(period, grp, cell) |> arrange(period, grp) |>
+  pivot_wider(names_from = grp, values_from = cell, values_fill = "") |>
+  left_join(by_period |> filter(grp == "all") |> transmute(period, records = big(records)), by = "period") |>
+  kable(align = "lrrrrrrrrr", caption = "Share of presence records far outside the IUCN range, by period of observation and method group (both sources; a cell with fewer than 1,000 scored records is left empty).")
+```
+
+```{r}
+#| label: fig-year
+#| fig-cap: "Share of presence records far outside the IUCN range by year of observation, 1950 on, by method group. Point size is the number of scored records; years with fewer than 500 are left out."
+#| fig-height: 6
+
+by_year <- q("SELECT yr, {group_sql} AS grp, sum(n) AS records, coalesce(sum(n) FILTER (loc = 'far'), 0) / sum(n) AS far FROM occ_yr WHERE presence AND is_ref AND yr >= 1950 GROUP BY 1, 2")
+by_year |> filter(records >= 500, grp != "other") |> mutate(grp = factor(grp, GROUPS)) |>
+  ggplot(aes(yr, far)) + geom_line(colour = "grey60", linewidth = 0.3) + geom_point(aes(size = records), colour = "#4c78a8", alpha = 0.7) +
+  facet_wrap(~grp, ncol = 2) + scale_y_continuous(labels = label_percent()) + scale_size_area(max_size = 4, labels = label_comma()) +
+  labs(x = "year of observation", y = "records far outside the range", size = "records") + theme_minimal(base_size = 11)
+```
+
+### Old datasets
+
+The same question at the dataset: is a dataset whose records are older more often far outside the ranges? For every
+dataset with at least `r ds_min_n` scored records, the record-weighted mean year of observation against its far
+share, as a rank correlation within each method group. For the GBIF datasets the year the dataset was **registered**
+is a second clock, closer to the age of the processing than to the age of the samples.
+
+```{r}
+#| label: year-datasets
+
+tbl_cache("gbif_ds_dates", glue("
+  SELECT key AS dataset, try_cast(left(created, 4) AS INTEGER) AS yr_registered
+  FROM read_json('{dir_gds}/*.json', columns = {{key: 'VARCHAR', created: 'VARCHAR'}})"))
+dsy <- q("
+  SELECT y.src, y.dataset, {group_sql} AS grp, sum(y.n) AS n_scored, coalesce(sum(y.n) FILTER (y.loc = 'far'), 0) / sum(y.n) AS far,
+         sum(y.yr * y.n) / sum(y.n) FILTER (y.yr IS NOT NULL) AS yr_obs, any_value(g.yr_registered) AS yr_registered
+  FROM occ_yr y LEFT JOIN gbif_ds_dates g ON y.src = 'gbif' AND g.dataset = y.dataset
+  WHERE y.presence AND y.is_ref GROUP BY 1, 2, 3 HAVING sum(y.n) >= {ds_min_n}")
+rho <- \(x, y) { ok <- !is.na(x) & !is.na(y); if (sum(ok) < 10) NA_real_ else cor(x[ok], y[ok], method = "spearman") }
+dsy |> group_by(`method group` = factor(grp, GROUPS)) |>
+  summarise(
+    datasets = n(), `rho, year observed` = rho(yr_obs, far), `rho, year registered (GBIF)` = rho(yr_registered, far),
+    `median far, observed before 2000` = median(far[yr_obs < 2000], na.rm = TRUE), `2000-2014` = median(far[yr_obs >= 2000 & yr_obs < 2015], na.rm = TRUE),
+    `2015 on` = median(far[yr_obs >= 2015], na.rm = TRUE),
+    `datasets >= 20% far, before 2000` = mean(far[yr_obs < 2000] >= ds_thr, na.rm = TRUE), `datasets >= 20% far, 2015 on` = mean(far[yr_obs >= 2015] >= ds_thr, na.rm = TRUE)) |>
+  mutate(across(starts_with("rho"), \(x) formatC(x, format = "f", digits = 2)), across(c(5:9), pct)) |>
+  kable(align = "lrrrrrrrr", caption = "Datasets: rank correlation (Spearman) between a dataset's year and its far share, the median far share by the mean year of its records, and the share of datasets at or above the flagging threshold. A negative rho says older datasets stray more.")
+```
+
+```{r}
+#| label: year-edna
+
+edna_y <- dsy |> filter(grp == "eDNA")
+band <- \(y) cut(y, c(-Inf, 2009, 2014, 2019, 2022, Inf), labels = c("to 2009", "2010-2014", "2015-2019", "2020-2022", "2023 on"))
+tab_edna <- \(d, y, clock) d |> filter(!is.na({{ y }})) |> group_by(clock = clock, years = band({{ y }})) |>
+  summarise(datasets = n(), records = sum(n_scored), `median dataset` = median(far), `datasets >= 20% far` = sum(far >= ds_thr), far = sum(far * n_scored) / sum(n_scored)) |>
+  relocate(far, .after = records)
+bind_rows(tab_edna(edna_y, yr_obs, "year observed (OBIS and GBIF)"), tab_edna(edna_y |> filter(src == "gbif"), yr_registered, "year registered (GBIF)")) |>
+  mutate(across(c(far, `median dataset`), pct), records = big(records)) |>
+  kable(align = "llrrrrr", caption = "DNA-derived datasets by the mean year of their records and, for GBIF, by the year the dataset was registered.")
+```
+
+## The DNA-derived records and the footprint
+
+Silas' own test: how much area do the DNA-derived records add to a species? For every species with eDNA presence
+records, the pieces its other records already occupy are compared with the pieces only eDNA puts it in.
+
+```{r}
+#| label: dna-footprint
+
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE sp_piece AS
+  SELECT aphia, piece, bool_or(method <> 'edna') AS other, bool_or(method = 'edna') AS edna,
+         sum(n) FILTER (method = 'edna') AS n_edna, sum(n) FILTER (method <> 'edna') AS n_other
+  FROM pres WHERE piece IS NOT NULL GROUP BY 1, 2")
+tier <- read_csv(f_tier, col_types = cols(piece = col_character())) |> select(aphia, piece, tier)
+dbWriteTable(con, "tier", tier, temporary = TRUE, overwrite = TRUE)
+q("
+  WITH a AS (SELECT s.*, (tp.aphia IS NOT NULL) AS in_range, (r.aphia IS NOT NULL) AS is_ref FROM sp_piece s
+             LEFT JOIN ref_taxa r USING (aphia) LEFT JOIN truth_piece tp USING (aphia, piece))
+  SELECT 'species with eDNA records' AS measure, CAST(count(DISTINCT aphia) FILTER (edna) AS VARCHAR) AS n FROM a
+  UNION ALL SELECT 'species that eDNA alone puts in at least one more piece', CAST(count(DISTINCT aphia) FILTER (edna AND NOT other) AS VARCHAR) FROM a
+  UNION ALL SELECT 'taxon x piece pairs from eDNA alone', CAST(count(*) FILTER (edna AND NOT other) AS VARCHAR) FROM a
+  UNION ALL SELECT 'of those with an IUCN range: outside the range pieces', printf('%d of %d (%.0f%%)', count(*) FILTER (edna AND NOT other AND is_ref AND NOT in_range), count(*) FILTER (edna AND NOT other AND is_ref),
+                   100.0 * count(*) FILTER (edna AND NOT other AND is_ref AND NOT in_range) / count(*) FILTER (edna AND NOT other AND is_ref)) FROM a
+  UNION ALL SELECT 'pairs from other records, with an IUCN range: outside the range pieces', printf('%d of %d (%.0f%%)', count(*) FILTER (other AND is_ref AND NOT in_range), count(*) FILTER (other AND is_ref),
+                   100.0 * count(*) FILTER (other AND is_ref AND NOT in_range) / count(*) FILTER (other AND is_ref)) FROM a") |>
+  kable(align = "lr", caption = "What eDNA records add to species footprints, at piece grain.")
+q("
+  SELECT coalesce(t.tier, 'no evidence row') AS \"tier in the range-evidence rule\", count(*) AS \"pieces from eDNA alone\", count(DISTINCT s.aphia) AS species
+  FROM sp_piece s JOIN sp USING (aphia) LEFT JOIN tier t USING (aphia, piece)
+  WHERE s.edna AND NOT s.other AND sp.tier LIKE 'og tier%' GROUP BY 1 ORDER BY 2 DESC") |>
+  kable(format.args = list(big.mark = ","), caption = "Gap-fill species: where the range-evidence rule of `explore_range_evidence.qmd` already puts the pieces that only eDNA records name. `records` and `expert` pieces enter the background; `adjacent` the mask; `stray_record` and `list_only` neither.")
+```
+
+```{r}
+#| label: fig-examples
+#| fig-cap: "Three species whose eDNA records fall far from the rest. Blue: IUCN range cells; grey: cells with other presence records; red: cells with eDNA records only."
+#| fig-height: 9
+
+ex <- q("
+  SELECT s.aphia, sp.species, count(*) FILTER (s.edna AND NOT s.other AND tp.aphia IS NULL) AS far_pieces
+  FROM sp_piece s JOIN sp USING (aphia) JOIN ref_taxa r USING (aphia) LEFT JOIN truth_piece tp USING (aphia, piece)
+  GROUP BY 1, 2 ORDER BY 3 DESC, 1 LIMIT 2") |> bind_rows(q("SELECT aphia, species, 0 AS far_pieces FROM sp WHERE aphia = 126436")) |> distinct(aphia, .keep_all = TRUE)
+cells <- q("
+  SELECT aphia, idx, bool_or(method <> 'edna') AS other FROM pres WHERE aphia IN ({paste(ex$aphia, collapse = ', ')}) GROUP BY 1, 2") |>
+  mutate(kind = if_else(other, "other records", "eDNA only")) |>
+  bind_rows(q("SELECT aphia, idx FROM truth05 WHERE aphia IN ({paste(ex$aphia, collapse = ', ')})") |> mutate(kind = "IUCN range")) |>
+  mutate(lon = -180 + ((idx - 1) %% 720) * 0.5 + 0.25, lat = 90 - ((idx - 1) %/% 720) * 0.5 - 0.25,
+         kind = factor(kind, c("IUCN range", "other records", "eDNA only"))) |>
+  left_join(ex, by = "aphia") |> arrange(kind)
+land <- ne_countries(scale = "medium", returnclass = "sf")
+ggplot() + geom_sf(data = land, fill = "grey93", colour = NA) +
+  geom_tile(data = cells, aes(lon, lat, fill = kind), width = 0.5, height = 0.5) +
+  geom_point(data = filter(cells, kind == "eDNA only"), aes(lon, lat), colour = "#d62728", size = 0.9) +
+  scale_fill_manual(values = c(`IUCN range` = "#a6cee3", `other records` = "grey35", `eDNA only` = "#d62728"), name = NULL) +
+  facet_wrap(~species, ncol = 1) + coord_sf(expand = FALSE) + labs(x = NULL, y = NULL) +
+  theme_minimal(base_size = 10) + theme(legend.position = "bottom", strip.text = element_text(face = "italic"))
+```
+
+## Judging a dataset by its records
+
+The test asked for: the share of a dataset's records that fall far outside the ranges of the species it reports,
+with a threshold above which the whole dataset goes. Two things decide whether that works: how much of the bad
+records such datasets hold, and how many good records go with them.
+
+```{r}
+#| label: dataset-test
+
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE dsp AS
+  SELECT src, dataset, aphia, sum(n) AS n, coalesce(sum(n) FILTER (loc = 'far'), 0) AS n_far, coalesce(sum(n) FILTER (loc = 'in'), 0) AS n_in
+  FROM refp GROUP BY 1, 2, 3")
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE spx AS SELECT src, aphia, sum(n) AS n, sum(n_far) AS n_far FROM dsp GROUP BY 1, 2")
+# expected far share of a dataset from what its species do in every OTHER dataset of the same source (species with >= 20 records elsewhere)
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE dsx AS
+  WITH a AS (SELECT d.*, s.n - d.n AS n_oth, s.n_far - d.n_far AS far_oth FROM dsp d JOIN spx s USING (src, aphia))
+  SELECT src, dataset, sum(n) AS n, sum(n_far) AS n_far, sum(n_in) AS n_in, count(*) AS species,
+         coalesce(sum(n) FILTER (n_oth >= 20), 0) AS n_cmp, coalesce(sum(n_far) FILTER (n_oth >= 20), 0) AS far_cmp,
+         coalesce(sum(n * far_oth / n_oth) FILTER (n_oth >= 20), 0) AS far_exp
+  FROM a GROUP BY 1, 2")
+thr_tbl <- q("
+  WITH t(thr) AS (VALUES (0.05), (0.10), (0.20), (0.30), (0.50)), tot AS (SELECT src, sum(n_far) AS f, sum(n_in) AS i FROM dsx GROUP BY 1)
+  SELECT d.src AS source, t.thr AS threshold, count(*) AS datasets, sum(d.n) AS records, sum(d.n_far) / any_value(tot.f) AS far_caught, sum(d.n_in) / any_value(tot.i) AS in_lost,
+         sum(d.n_in) / sum(d.n_far) AS in_lost_per_far
+  FROM t, dsx d JOIN tot USING (src) WHERE d.n >= {ds_min_n} AND d.n_far / d.n >= t.thr GROUP BY 1, 2 ORDER BY 1, 2")
+thr_tbl |> mutate(threshold = pct(threshold, 0), far_caught = pct(far_caught), in_lost = pct(in_lost, 2), in_lost_per_far = round(in_lost_per_far, 1), across(c(datasets, records), big)) |>
+  kable(align = "r", caption = glue("Dropping every dataset whose far share reaches the threshold (datasets with at least {ds_min_n} scored records): the share of all far records caught, the share of all in-range records lost, and in-range records lost per far record caught."))
+```
+
+A dataset can also look bad because the reference is wrong for the species it reports: a range drawn too small, an
+introduced population, a name that covers two species. So the second test compares each dataset with what the same
+species do in every other dataset.
+
+```{r}
+#| label: dataset-verdict
+
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE dsv AS
+  SELECT x.*, d.title, d.method, d.dna_ds,
+         CASE WHEN x.n < {ds_min_n} THEN 'too few records'
+              WHEN x.n_far / x.n < {ds_thr} THEN 'ok'
+              WHEN x.n_cmp < {ds_min_n} THEN 'high, not comparable'
+              WHEN x.far_exp * {ds_ratio} >= x.far_cmp THEN 'high, as its species elsewhere'
+              ELSE 'flagged' END AS verdict
+  FROM dsx x LEFT JOIN ds d USING (src, dataset)"))
+q("
+  SELECT src AS source, verdict, count(*) AS datasets, sum(n) AS records, sum(n_far) / sum(sum(n_far)) OVER (PARTITION BY src) AS share_of_far,
+         sum(n_in) / sum(sum(n_in)) OVER (PARTITION BY src) AS share_of_in
+  FROM dsv GROUP BY 1, 2 ORDER BY 1, 3 DESC") |>
+  mutate(across(c(share_of_far, share_of_in), \(x) pct(x, 2)), across(c(datasets, records), big)) |>
+  kable(align = "r", caption = glue("Verdict per dataset at a far share of {pct(ds_thr, 0)} and at least {ds_ratio} times what its species do elsewhere."))
+q("
+  SELECT src AS source, coalesce(method, 'unclassified') AS method, count(*) AS datasets, count(*) FILTER (verdict = 'flagged') AS flagged,
+         median(n_far / n) AS median_far, quantile_cont(n_far / n, 0.9) AS p90_far
+  FROM dsv WHERE n >= {ds_min_n} GROUP BY 1, 2 ORDER BY 1, count(*) FILTER (verdict = 'flagged') * 1.0 / count(*) DESC") |>
+  mutate(share_flagged = pct(flagged / datasets), median_far = pct(median_far), p90_far = pct(p90_far)) |>
+  kable(align = "r", caption = "Datasets by the method class of their description: how many are flagged, and the median and 90th percentile of the far share.")
+q("
+  SELECT src AS source, left(coalesce(title, dataset), 80) AS dataset, coalesce(method, '') AS method, n AS records, species, n_far / n AS far, far_exp / nullif(n_cmp, 0) AS expected_far
+  FROM dsv WHERE verdict = 'flagged' ORDER BY n_far - far_exp DESC LIMIT 30") |>
+  show(caption = "The thirty flagged datasets with the most far records beyond expectation.")
+
+dsv <- q("SELECT src, dataset, title, method, dna_ds, n AS n_scored, species AS n_species, n_far, n_far / n AS far, far_exp / nullif(n_cmp, 0) AS expected_far, verdict FROM dsv")
+write_csv(dsv |> arrange(src, desc(n_far)), glue("{dir_out}/occ_qc_datasets.csv"))
+dbWriteTable(con, "verdict", dsv |> select(src, dataset, verdict), temporary = TRUE, overwrite = TRUE)
+```
+
+```{r}
+#| label: fig-datasets
+#| fig-cap: "Datasets with at least 30 scored records: far share against the number of records, by method class of the dataset. Red: flagged."
+#| fig-height: 7
+
+dsv |> filter(n_scored >= ds_min_n) |> mutate(method = coalesce(method, "unclassified")) |>
+  ggplot(aes(n_scored, far, colour = verdict == "flagged")) + geom_point(size = 0.6, alpha = 0.5) +
+  geom_hline(yintercept = ds_thr, linetype = 2, linewidth = 0.3) +
+  scale_x_log10(labels = label_comma()) + scale_y_continuous(labels = label_percent()) +
+  scale_colour_manual(values = c(`TRUE` = "#d62728", `FALSE` = "grey45"), guide = "none") +
+  facet_wrap(~method, ncol = 4) + labs(x = "scored records", y = "far outside the range") + theme_minimal(base_size = 10)
+```
+
+Where the far records sit by species says how much of the problem is the reference and not the dataset:
+
+```{r}
+#| label: by-species
+
+q("
+  WITH s AS (SELECT aphia, sum(n) AS n, sum(n_far) AS n_far, count(DISTINCT (src, dataset)) FILTER (n_far > 0) AS ds_far FROM dsp GROUP BY 1)
+  SELECT CASE WHEN n_far / n >= 0.5 THEN '>= 50% of the species'' records are far' WHEN n_far / n >= 0.1 THEN '10-50%' WHEN n_far / n >= 0.01 THEN '1-10%' ELSE 'under 1%' END AS \"species by far share\",
+         count(*) AS species, sum(n_far) AS far_records, sum(n_far) / (SELECT sum(n_far) FROM dsp) AS share_of_far, median(ds_far) AS median_datasets
+  FROM s WHERE n_far > 0 GROUP BY 1 ORDER BY min(n_far / n) DESC") |>
+  mutate(share_of_far = pct(share_of_far), across(c(species, far_records), big)) |>
+  kable(align = "r", caption = "Far records by how far-prone the species is. A species far in most of its records, across several datasets, has a reference range that needs review, not bad datasets.")
+```
+
+## Absences
+
+A third of the GBIF records and more than a quarter of the OBIS records of the scanned species are absences. As
+presences they are plain errors, and the filter below takes them out of the fit points. As **absences** they are the
+one thing presence-only data cannot give: a place where somebody looked for the species and did not find it. A
+background point only says "the environment here was available"; a survey absence says "and the species was not
+recorded" [@guillera2015; @fithian2015]. The test proposed for telling the two apart: an absence counts when the
+**same dataset also records the species present** somewhere, because then the species was on the survey's list and
+its observers could recognise it. An absence from a dataset that never records the species may be a list entry
+nobody looked for.
+
+### Where they come from
+
+```{r}
+#| label: absence-source
+
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE ds_sp AS SELECT src, dataset, aphia, coalesce(sum(n) FILTER (presence), 0) AS n_pres, coalesce(sum(n) FILTER (absence), 0) AS n_abs FROM occ GROUP BY 1, 2, 3")
+abs_m <- q("
+  SELECT o.src AS source, o.method, count(DISTINCT o.dataset) AS datasets, count(DISTINCT o.aphia) AS species, sum(o.n) AS absence_records,
+         coalesce(sum(o.n) FILTER (d.n_pres > 0), 0) / sum(o.n) AS species_present_in_dataset
+  FROM occ o JOIN ds_sp d USING (src, dataset, aphia) WHERE o.absence GROUP BY 1, 2")
+bind_rows(abs_m |> group_by(source) |> summarise(method = "(all)", datasets = sum(datasets), species = NA, species_present_in_dataset = sum(species_present_in_dataset * absence_records) / sum(absence_records), absence_records = sum(absence_records)),
+          abs_m |> filter(absence_records >= 100000)) |> arrange(source, desc(absence_records)) |>
+  mutate(species_present_in_dataset = pct(species_present_in_dataset), across(c(datasets, species, absence_records), \(x) ifelse(is.na(x), "", big(x)))) |>
+  kable(align = "llrrrr", caption = "Absence records by source and method class (classes with at least 100,000), and the share that comes from a dataset in which the same species is also recorded present.")
+abs_top <- q("
+  WITH t AS (SELECT coalesce(g.title, o.dataset) AS title, o.src, mode(o.method) AS method, count(DISTINCT o.aphia) AS species, sum(o.n) AS absence_records,
+                    coalesce(sum(o.n) FILTER (d.n_pres > 0), 0) / sum(o.n) AS targeted
+             FROM occ o JOIN ds_sp d USING (src, dataset, aphia) LEFT JOIN ds g ON g.src = o.src AND g.dataset = o.dataset WHERE o.absence GROUP BY 1, 2)
+  SELECT title, string_agg(src, ' + ' ORDER BY src) AS sources, any_value(method) AS method, max(species) AS species, max(absence_records) AS absence_records, max(targeted) AS species_present_in_dataset
+  FROM t GROUP BY 1 ORDER BY 5 DESC")
+abs_top |> head(12) |> mutate(title = str_trunc(title, 70), species_present_in_dataset = pct(species_present_in_dataset), across(c(species, absence_records), big)) |>
+  kable(align = "lllrrr", caption = "The twelve datasets with the most absence records (a dataset in both sources is counted once, at the larger count).")
+```
+
+The absences are concentrated: the two largest datasets hold `r pct(sum(head(abs_top$absence_records, 2)) / sum(abs_top$absence_records), 0)`
+and the twelve largest `r pct(sum(head(abs_top$absence_records, 12)) / sum(abs_top$absence_records), 0)` of all
+absence records. They come from fixed-list surveys (visual transects, trawl and plankton hauls, monitoring
+programmes) and from eDNA tables that publish zero reads; telemetry, citizen science and collections produce
+almost none.
+
+### Do they hold up
+
+Three checks: where the absences fall against the range, whether another record puts the species in the same cell,
+and how many visits stand behind an absence.
+
+```{r}
+#| label: absence-cells
+
+# one row per taxon x 0.5-degree cell: any presence, a targeted absence (species present elsewhere in the same dataset), an untargeted one
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE abs_cell AS
+  SELECT o.aphia, o.idx, any_value(o.piece) AS piece, any_value(o.is_ref) AS is_ref, any_value(o.loc) AS loc,
+         bool_or(o.presence) AS pres,
+         bool_or(o.absence AND d.n_pres > 0 AND o.method <> 'edna') AS abs_t,
+         bool_or(o.absence AND d.n_pres > 0 AND o.method = 'edna')  AS abs_dna,
+         bool_or(o.absence AND d.n_pres = 0) AS abs_u
+  FROM occ o JOIN ds_sp d USING (src, dataset, aphia) WHERE NOT o.dropped GROUP BY 1, 2")
+kind_sql <- "CASE WHEN abs_t THEN 'absence, species present in the dataset' WHEN abs_dna THEN 'absence, eDNA (zero reads)' WHEN abs_u THEN 'absence, species never present in the dataset' ELSE 'presence only' END"
+abs_k <- q("
+  SELECT {kind_sql} AS kind, count(*) AS cells, count(*) FILTER (pres) AS also_present, count(*) FILTER (NOT pres) AS absence_only,
+         count(*) FILTER (is_ref AND NOT pres) AS scored, count(*) FILTER (is_ref AND NOT pres AND loc = 'in') AS n_in,
+         count(*) FILTER (is_ref AND NOT pres AND loc = 'edge') AS n_edge, count(*) FILTER (is_ref AND NOT pres AND loc = 'far') AS n_far
+  FROM abs_cell GROUP BY 1 ORDER BY 2 DESC")
+abs_k |> filter(kind != "presence only") |>
+  transmute(`taxon x cell pairs` = kind, `a presence record in the same cell` = pct(also_present / cells), cells = big(cells),
+            `absence only` = big(absence_only), `of those with a range: in` = pct(n_in / scored), edge = pct(n_edge / scored), far = pct(n_far / scored)) |>
+  relocate(cells, .after = 1) |>
+  kable(align = "lrrrrrr", caption = "Absences at 0.5-degree cells: how often another record puts the species in the same cell, and where the absence-only cells fall against the IUCN range.")
+```
+
+```{r}
+#| label: absence-visits
+
+# visits behind an absence: dates with a non-detection per taxon x cell, the larger of the two sources (a dataset in both would count twice)
+vis <- q("
+  WITH a AS (SELECT y.src, y.aphia, y.idx, sum(y.n_date) AS n_date, count(DISTINCT y.yr) AS n_yr
+             FROM occ_yr y JOIN ds_sp d USING (src, dataset, aphia) WHERE y.absence AND d.n_pres > 0 AND y.method <> 'edna' GROUP BY 1, 2, 3),
+       b AS (SELECT aphia, idx, max(n_date) AS n_date, max(n_yr) AS n_yr FROM a GROUP BY 1, 2)
+  SELECT CASE WHEN n_date <= 1 THEN '1' WHEN n_date < 5 THEN '2-4' WHEN n_date < 20 THEN '5-19' ELSE '20 or more' END AS dates_without_detection,
+         count(*) AS cells, count(*) FILTER (c.pres) AS also_present, count(*) FILTER (n_yr >= 3) AS in_3_or_more_years
+  FROM b JOIN abs_cell c USING (aphia, idx) WHERE c.abs_t GROUP BY 1 ORDER BY min(n_date)")
+vis |> mutate(share = pct(cells / sum(cells)), `a presence record in the same cell` = pct(also_present / cells), `absent in 3 or more years` = pct(in_3_or_more_years / cells), cells = big(cells)) |>
+  select(`dates without a detection` = dates_without_detection, cells, share, `a presence record in the same cell`, `absent in 3 or more years`) |>
+  kable(align = "lrrrr", caption = "Targeted absence cells by the number of dates on which the species was looked for and not found.")
+same_yr <- q("
+  WITH py AS (SELECT DISTINCT src, dataset, aphia, yr FROM occ_yr WHERE presence)
+  SELECT sum(y.n) FILTER (py.aphia IS NOT NULL) / sum(y.n) AS x
+  FROM occ_yr y JOIN ds_sp d USING (src, dataset, aphia) LEFT JOIN py USING (src, dataset, aphia, yr) WHERE y.absence AND d.n_pres > 0")$x
+```
+
+Of the targeted absence records, `r pct(same_yr)` fall in a year in which the same dataset also recorded the
+species present, which is the stricter form of the test.
+
+### What they would add
+
+```{r}
+#| label: absence-species
+
+abs_sp <- q("
+  WITH s AS (SELECT aphia, count(*) FILTER (pres) AS c_pres, count(*) FILTER (abs_t AND NOT pres) AS c_abs FROM abs_cell GROUP BY 1)
+  SELECT CASE WHEN sp.tier LIKE 'og tier%' THEN 'gap-fill species' WHEN sp.in_universe THEN 'other US-universe species' ELSE 'reference only' END AS species_set,
+         count(*) AS species, count(*) FILTER (c_abs > 0) AS with_absence_cells, count(*) FILTER (c_abs >= 10) AS ge_10, count(*) FILTER (c_abs >= 50) AS ge_50,
+         count(*) FILTER (c_abs >= 10 AND c_abs >= c_pres) AS as_many_as_presence, median(c_abs) FILTER (c_abs > 0) AS median_absence_cells, median(c_pres) FILTER (c_abs > 0) AS median_presence_cells
+  FROM s JOIN sp USING (aphia) GROUP BY 1 ORDER BY 2 DESC")
+abs_sp |> transmute(`species set` = species_set, `with targeted absence-only cells` = paste0(big(with_absence_cells), " (", pct(with_absence_cells / species), ")"), species = big(species),
+                    `10 or more` = big(ge_10), `50 or more` = big(ge_50), `as many as presence cells` = big(as_many_as_presence),
+                    `median absence cells` = median_absence_cells, `median presence cells` = median_presence_cells) |>
+  relocate(species, .after = 1) |>
+  kable(align = "lrrrrrrr", caption = "Species with targeted absence-only cells (0.5 degrees; the species has no presence record in the cell from any dataset).")
+# where the absence cells of the gap-fill species sit in the range-evidence rule: a background piece, a mask-only piece or neither
+abs_bg <- q("
+  WITH t AS (SELECT aphia, piece, background, mask FROM read_csv('{f_tier}'))
+  SELECT CASE WHEN t.background THEN 'in a background piece' WHEN t.mask THEN 'in a mask-only piece' WHEN c.piece IS NULL THEN 'no marine piece' ELSE 'outside the background and the mask' END AS place,
+         count(*) AS cells, count(DISTINCT c.aphia) AS species
+  FROM abs_cell c JOIN sp USING (aphia) LEFT JOIN t ON t.aphia = c.aphia AND t.piece = c.piece
+  WHERE sp.tier LIKE 'og tier%' AND c.abs_t AND NOT c.pres GROUP BY 1 ORDER BY 2 DESC")
+abs_bg |> mutate(share = pct(cells / sum(cells)), across(c(cells, species), big)) |>
+  kable(align = "lrrr", caption = "Gap-fill species: targeted absence-only cells by where the range-evidence rule of `explore_range_evidence.qmd` puts their piece.")
+```
+
+An absence inside a background piece competes directly with a background point: the same region, but a place that was
+visited. An absence outside the background and the mask adds nothing the mask does not already say.
+
+### How the pipeline treats them, and how it could use them
+
+`obissdm::mp_standardize()` already writes absences into each species file as `absence_points`, one per cell that has
+an absence and no presence, with no test of the dataset. Nothing reads them: the models are fitted on `fit_points`
+against background points and evaluated on `eval_points` against absences drawn from the same background pool. Three
+uses, in order of risk:
+
+1. **Evaluation.** Score each model on its real zeros (sensitivity on held-out presences, specificity on survey
+   absences) beside the background-based metrics. It changes no fit and tells where a model over-predicts.
+2. **Background.** The fork's target-group background already draws background points from where records of the
+   group exist [@phillips2009]. The cells a fixed-list survey visited are the best-documented part of that pool; a
+   survey absence can enter as a background point with a larger weight.
+3. **Fit as zeros.** The ensemble's classifiers (random forest, boosted trees, GLM) can take true absences as the
+   zero class; Maxent cannot. Pooling presence-only and presence-absence data in one likelihood is the formal route
+   [@fithian2015; @isaac2020; @fletcher2019], and it is a different model from the one the round runs.
+
+Three cautions apply to any of them: a non-detection on one date is not an absence (the visits table above), the
+absences cluster in a few survey regions, so unweighted they would pull a model towards those regions, and an eDNA
+absence (zero reads) carries the same doubts as an eDNA presence.
+
+### In the gridded product
+
+`explore_range_evidence.qmd` took its records from OBIS' `speciesgrids` product, whose build query has no filter on
+absence. The check: of the taxon × cell pairs the scans hold only as absences, how many does `speciesgrids` have as
+occupied, against the pairs with at least one presence record.
+
+```{r}
+#| label: absences
+
+q("
+  WITH a AS (SELECT aphia, idx, bool_or(presence) AS has_presence, sum(n) AS n FROM occ WHERE NOT dropped GROUP BY 1, 2),
+       s AS (SELECT DISTINCT aphia, idx FROM '{dir_re}/occ05.parquet')
+  SELECT CASE WHEN has_presence THEN 'at least one presence record' ELSE 'absence records only' END AS \"taxon x cell pairs in the scans\",
+         count(*) AS pairs, count(s.aphia) AS in_speciesgrids, count(s.aphia) / count(*) AS share
+  FROM a LEFT JOIN s USING (aphia, idx) GROUP BY 1") |>
+  mutate(share = pct(share), across(c(pairs, in_speciesgrids), big)) |> kable(align = "lrrr")
+```
+
+## Proposed filter and what it removes
+
+Applied in order to the records of the gap-fill species, each record counted under the first rule that removes it.
+
+```{r}
+#| label: filter
+
+RULES <- tribble(
+  ~rule, ~label, ~sql,
+  "absence",   "absence records (set aside as absences, not as presences)", "NOT presence AND absence",
+  "dropped",   "dropped by OBIS quality control",                         "NOT presence",
+  "fossil",    "fossil and living (captive) specimens",                   "bor IN ('FOSSIL_SPECIMEN', 'LIVING_SPECIMEN')",
+  "edna",      "DNA-derived records",                                     "method = 'edna'",
+  "dataset",   "flagged datasets",                                        "coalesce(v.verdict, '') = 'flagged'",
+  "coords",    "zero coordinates or uncertainty >= 100 km",               "coalesce(i_zero, FALSE) OR unc = 'ge100km'",
+  "captive",   "remarks say captive, market or released",                 "coalesce(rem_captive, FALSE)",
+  "year",      "before 1950 (the OBIS pipeline's own floor)",             "yr_max < 1950")
+case_sql <- paste0("CASE ", paste(glue("WHEN {RULES$sql} THEN '{RULES$rule}'"), collapse = " "), " ELSE 'keep' END")
+tbl_cache("occ_rule", force = redo_sc, sql = glue("
+  SELECT o.src, o.aphia, o.dataset, o.idx, o.piece, o.method, o.n, o.is_ref, o.loc, {case_sql} AS rule
+  FROM occ o LEFT JOIN verdict v USING (src, dataset)"))
+gap <- "SELECT r.* FROM occ_rule r JOIN sp USING (aphia) WHERE sp.tier LIKE 'og tier%'"
+eff <- q("
+  WITH g AS ({gap}),
+       cell AS (SELECT aphia, idx, bool_or(rule = 'keep') AS kept, min(CASE rule WHEN 'keep' THEN NULL ELSE rule END) AS a_rule,
+                       count(DISTINCT rule) FILTER (rule <> 'keep') AS n_rules FROM g GROUP BY 1, 2),
+       lost AS (SELECT a_rule AS rule, count(*) AS cells_only_this_rule FROM cell WHERE NOT kept AND n_rules = 1 GROUP BY 1),
+       r AS (SELECT rule, sum(n) AS records, count(DISTINCT aphia) AS species FROM g GROUP BY 1)
+  SELECT r.*, coalesce(lost.cells_only_this_rule, 0) AS cells_only_this_rule FROM r LEFT JOIN lost USING (rule)")
+tot <- q("
+  WITH g AS ({gap}),
+       cell AS (SELECT aphia, idx, any_value(piece) AS piece, bool_or(rule = 'keep') AS kept, bool_or(rule NOT IN ('absence', 'dropped')) AS was_presence FROM g GROUP BY 1, 2),
+       s AS (SELECT aphia, count(*) FILTER (was_presence) AS cells0, count(*) FILTER (kept) AS cells1,
+                    count(DISTINCT piece) FILTER (was_presence) AS p0, count(DISTINCT piece) FILTER (kept) AS p1 FROM cell GROUP BY 1)
+  SELECT count(*) AS species, count(*) FILTER (cells0 > 0) AS with_presence, count(*) FILTER (cells0 > 0 AND cells1 = 0) AS left_with_none,
+         count(*) FILTER (cells0 >= 10 AND cells1 < 10) AS fall_under_10_cells, count(*) FILTER (p1 < p0) AS lose_a_piece,
+         sum(cells0) AS presence_cells, sum(cells1) AS kept_cells FROM s")
+left_join(RULES |> select(rule, label), eff, by = "rule") |> bind_rows(eff |> filter(rule == "keep") |> mutate(label = "kept")) |>
+  mutate(across(c(records, species, cells_only_this_rule), \(x) coalesce(as.numeric(x), 0)), share = pct(records / sum(records)), across(c(records, species, cells_only_this_rule), big)) |>
+  select(rule = label, records, share, species, `taxon x cell pairs lost to this rule alone` = cells_only_this_rule) |>
+  kable(align = "lrrrr", caption = "Records of the gap-fill species by the first rule that removes them (OBIS and GBIF together; a dataset in both sources counts twice).")
+write_csv(left_join(RULES |> select(rule, label, sql), eff, by = "rule"), glue("{dir_out}/occ_qc_rules.csv"))
+tot |> pivot_longer(everything(), names_to = "measure", values_to = "n") |> mutate(n = big(n)) |> kable(align = "lr", caption = "The gap-fill species before and after the filter, at 0.5-degree cells.")
+```
+
+## Findings
+
+```{r}
+#| label: findings
+#| include: false
+
+m    <- by_method |> filter(!is.na(far)) |> group_by(method) |> summarise(far = sum(far * records) / sum(records), records = sum(records))
+allf <- sum(m$far * m$records) / sum(m$records)
+mf   <- \(x) pct(m$far[m$method == x])
+edna_pairs <- q("
+  SELECT count(*) FILTER (s.edna AND NOT s.other AND tp.aphia IS NULL) / count(*) FILTER (s.edna AND NOT s.other) AS edna_out,
+         count(*) FILTER (s.other AND tp.aphia IS NULL) / count(*) FILTER (s.other) AS other_out
+  FROM sp_piece s JOIN ref_taxa r USING (aphia) LEFT JOIN truth_piece tp USING (aphia, piece)")
+fl   <- dsv |> summarise(n = sum(verdict == "flagged"), far = sum(n_far[verdict == "flagged"]) / sum(n_far), n_judged = sum(n_scored >= ds_min_n))
+effn <- eff |> mutate(share = records / sum(records))
+ef   <- \(x) pct(effn$share[effn$rule == x])
+fp   <- \(p, g = "all") pct(by_period$far[by_period$period == p & by_period$grp == g])
+ey   <- q("
+  SELECT sum(n) FILTER (loc = 'far' AND yr BETWEEN 2010 AND 2019) / sum(n) FILTER (yr BETWEEN 2010 AND 2019) AS f_10s,
+         sum(n) FILTER (loc = 'far' AND yr >= 2020) / sum(n) FILTER (yr >= 2020) AS f_20s, sum(n) FILTER (yr >= 2020) / sum(n) AS share_20s
+  FROM occ_yr WHERE presence AND is_ref AND method = 'edna'")
+ab_t <- abs_k |> filter(kind == "absence, species present in the dataset")
+ab_g <- abs_sp |> filter(species_set == "gap-fill species")
+ab_share <- sum(abs_m$species_present_in_dataset * abs_m$absence_records) / sum(abs_m$absence_records)
+n_pres_cells <- q("SELECT count(*) AS n FROM abs_cell WHERE pres")$n
+```
+
+- **Method matters, and eDNA is the outlier.** Across both sources `r pct(allf)` of presence records fall far outside
+  the IUCN range. DNA-derived records do so `r mf("edna")` of the time and museum collections
+  `r mf("collection")`; telemetry (`r mf("telemetry")`), imagery (`r mf("imagery")`), visual surveys
+  (`r mf("survey_visual")`), strandings (`r mf("stranding")`) and passive acoustics (`r mf("acoustic")`) are the
+  cleanest classes.
+- **What eDNA adds to a footprint is mostly wrong.** Of the taxon x piece pairs that only eDNA records name, for
+  species with a range, `r pct(edna_pairs$edna_out, 0)` are outside the range pieces, against
+  `r pct(edna_pairs$other_out, 0)` of the pairs named by other records.
+- **No single field finds DNA-derived records.** The extension, the dataset text (MGnify metagenomes publish no
+  extension), `organismQuantityType`, `associatedSequences` and the identification remarks each catch a part;
+  `basisOfRecord = MaterialSample` alone is neither necessary nor sufficient.
+- **A dataset threshold works, but it is a small lever.** At a far share of `r pct(ds_thr, 0)` and at least
+  `r ds_ratio` times what the same species do elsewhere, `r fl$n` of `r big(fl$n_judged)` judged datasets are flagged;
+  they hold `r pct(fl$far)` of all far records. Lower thresholds cost in-range records faster than they catch far
+  ones (table above). Most far records sit in large, mostly sound datasets, and two thirds of them belong to species
+  whose records are far in several datasets at once: there the range, or the name, is what needs review.
+- **Absences are the largest single issue.** `r ef("absence")` of the records of the gap-fill species in the two
+  snapshots are absences, and the gridded product that `explore_range_evidence.qmd` counted records from holds
+  absence-only cells as occupied.
+- **Older records stray more.** Records observed in 1950-1979 fall far outside the range `r fp("1950-1979")` of the
+  time and those before 1950 `r fp("before 1950")`, against `r fp("2020 on")` from 2020 on. The catch surveys and
+  fisheries of 1950-1979 reach `r fp("1950-1979", "catch surveys, fisheries")`. Visual surveys, telemetry and citizen
+  science show little trend with the year.
+- **For eDNA the year matters most, in the direction Silas described.** DNA-derived records of samples taken in
+  2010-2019 are far outside the range `r pct(ey$f_10s)` of the time, those from 2020 on `r pct(ey$f_20s)`, and
+  `r pct(ey$share_20s, 0)` of the scored eDNA records are from 2020 on. Even the recent ones stray several times as
+  often as records made by other methods in the same years, and a single year rests on one or two large datasets.
+  The year of the sample is a proxy: what changed is the pipeline and its reference library. The year a GBIF dataset
+  was registered carries no signal at all (nearly every DNA-derived dataset was registered from 2023 on), so an old
+  pipeline cannot be found by the publication date, and across datasets the rank correlation between year and far
+  share is weak for every method.
+- **Absences are worth keeping as absences, for a minority of species.** `r pct(ab_share, 0)` of the absence records
+  come from a dataset that also records the species present. Collapsed to cells they are few:
+  `r big(ab_t$absence_only)` taxon x cell pairs with a survey absence and no presence, against `r big(n_pres_cells)`
+  with a presence, and `r pct(ab_t$n_in / ab_t$scored, 0)` of them lie inside the species' range. Of the
+  `r big(ab_g$species)` gap-fill species `r big(ab_g$with_absence_cells)` have any and `r big(ab_g$ge_10)` have ten
+  or more. Two in five of the absence cells rest on a single date, so one non-detection should not count as an
+  absence. The pipeline already writes absences into the species files and reads them nowhere.
+- **`LivingSpecimen` is a label, not a method.** Its `r mf("living")` rests on about 20,000 records, most of them
+  field surveys filed under the wrong basis of record; one dredge and trawl dataset from the Great Barrier Reef
+  holds nine in ten of its far records. The pipeline drops the label, which costs little either way.
+- **Flags worth a rule:** zero coordinates and a coordinate uncertainty of 100 km or more. Flags
+  that are not: `ON_LAND` (the pipeline moves or drops those points itself), generalized coordinates, and the GBIF
+  country-mismatch and fuzzy-match issues, whose far shares are within a few points of the baseline.
+
+### Questions
+
+1. Drop every DNA-derived record, or keep those that fall inside the species' mask pieces? The first is Silas'
+   advice and costs `r ef("edna")` of the records; the second keeps eDNA where it agrees with other evidence, which
+   is where it adds nothing to the footprint anyway.
+2. Flag datasets at `r pct(ds_thr, 0)` and `r ds_ratio` times expectation, with the list reviewed by eye before use?
+   The flagged list mixes three different things: misassigned eDNA, farmed or introduced populations (true records,
+   outside the native range) and old trawl records with doubtful names.
+3. Farmed and introduced populations: fit on them or not? They are real occurrences but describe where people put
+   the species.
+4. Keep the OBIS pipeline's 1950 floor? It removes more cells than any other rule here, and the period that strays
+   most is the one just above it (1950-1979).
+5. A flagged dataset is judged on its vertebrates and dropped for all taxa. Acceptable, or judge by class?
+6. Absences: read them first in the evaluation, which changes no fit, and try them in the fit on a handful of
+   survey-rich species afterwards?
+
+## How a run would read it
+
+The models are fitted on points that `obissdm::mp_standardize()` prepares from full OBIS and GBIF exports. It
+already drops fossil and living specimens, absences, records before 1950, points on land and geographic and
+environmental outliers; it has no rule for DNA-derived records or for datasets. The filter above fits in front of
+it as a record predicate on the two exports (`basisOfRecord`, the dataset list, the DNA flags), which is also where
+the points of the 19,030 gap-fill species still have to be built: the gridded product used so far for counting
+records carries no record type, no dataset and no absence flag, so it cannot be filtered after the fact.
+
+The absences take the same route with one more test: an absence is kept, as an absence, when its dataset also
+records the species present and the record is not DNA-derived, and it is written to the species file as
+`absence_points` only for cells with no kept presence. `mp_standardize()` writes that data type already; the change is
+the dataset test in front of it and a reader behind it, first in the evaluation.
+
+## Limits
+
+- The reference is the IUCN range of about 6,100 mostly vertebrate taxa. The classes that matter most for eDNA
+  (microbes, algae, small invertebrates) have almost no ranges, so their error rate is not measured here; the fish,
+  mammal and coral records of the same datasets are the proxy.
+- "Far" is judged on pieces as large as an FAO area by a realm. A record 300 km outside a range but in the same piece
+  counts as "edge", not "far".
+- The method class of a dataset comes from regular expressions on its description. A sample of each class was read
+  by eye, not all of them.
+- The GBIF snapshot has no protocol, quantity type or sequence field per record, so a mixed GBIF dataset is classed
+  as a whole.
+- Datasets published to both OBIS and GBIF are scored once in each.
+- The year is the year of the event. For DNA-derived records the age that matters is that of the bioinformatic
+  pipeline and its reference library, which no field states; the year a GBIF dataset was registered is the nearest
+  proxy.
+- Absences are judged at 0.5° cells, ten times the 0.05° cells the models are fitted on. "A presence record in the
+  same cell" overstates the conflict at the fit grain, and the cell counts understate what a species would gain.
+  A non-detection is not proof of absence; detectability is not estimated here.
+- A dataset flagged here is flagged on its vertebrate records; dropping it also drops its other taxa.
+
+```{r}
+#| label: teardown
+#| include: false
+dbDisconnect(con, shutdown = TRUE)
+```

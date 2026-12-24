@@ -1,0 +1,491 @@
+---
+title: "Input points for the OBIS-method models: record rules applied to OBIS and GBIF"
+subtitle: "One pass over the record-level OBIS and GBIF snapshots, the record rules of `explore_occurrence_qc`, and the per-species point files, trusted absences and fitting areas the gap-fill run reads"
+author: "Ben Best"
+date: "2026-12-10"
+msens:
+  target_name: build_og_points
+  workflow_type: explore
+  dependency: [explore_occurrence_qc]
+  output: data/og/points_summary.csv
+format: html
+editor_options:
+  chunk_output_type: console
+---
+
+<!--
+WRITES the inputs of the gap-fill run under ~/_big/sdm/og_inputs/gapfill/ (OG_INPUTS_GAPFILL):
+  pts_rules/key={AphiaID}.parquet      presences after the record rules, every gap-fill and trial species
+  pts_rules1980/key=...                the same with a 1980 floor, trial species only
+  pts_default/key=...                  presences as the OBIS pipeline keeps them, trial species only
+  absence/key=...                      trusted absences (not read by the fit)
+  m_pieces.csv, m_pieces_trial.csv     fitting area (background) and map area (mask) per species x piece; the trial
+                                       table holds the IUCN range out so the rule can be tested against it
+  all_splist_gapfill.csv, species_ecoinfo.csv   the species list and habitat table in OBIS's layout
+READS the public snapshots, anonymous (about 45 min together, cached under {dir_big}/og_points/scan/):
+  s3://obis-open-data/occurrence/{x}*.parquet (16 resumable batches), s3://gbif-open-data-us-east-1/occurrence/{snapshot}/
+and the caches of explore_range_evidence.qmd (grid05, taxa, occ05) and explore_occurrence_qc.qmd (dataset descriptions).
+FLAGS: REDO_OG_POINTS=1 rebuilds everything, the scans included; OGP_REDO_RULES=1 rebuilds from the cached scans;
+OGP_NO_FETCH=1 makes no web request (the habitat lookup of new trial species needs WoRMS / FishBase);
+OGP_GBIF_SNAPSHOT (2026-12-01); BUILD_MEMORY_GB (12), BUILD_THREADS (8).
+The first scan caches were written by a scratch run of the same SQL (libs/og_points.R) on 2026-12-09.
+-->
+
+## Why
+
+The gap-fill run fits about nineteen thousand species with the OBIS pipeline. The pipeline reads one small file of
+points per species. Those files exist only for the species OBIS itself modelled, so this notebook builds them for
+the rest, and applies on the way the record rules that `explore_occurrence_qc` proposed and that were accepted on
+2026-12-09:
+
+1. absences are set aside as absences (OBIS's files take a GBIF zero count as a presence; see below);
+2. records OBIS itself rejects, fossils and captive specimens go;
+3. eDNA and other DNA-derived records go, all of them for this round;
+4. records of the datasets flagged as far outside the expert ranges go;
+5. zero coordinates, positions known only to 100 km and records whose remarks say captive, cultured, market or
+   released go;
+6. records before 1950, the pipeline's own floor, go.
+
+It also rebuilds the fitting area and the map area of each species from the filtered points, because the table of
+`explore_range_evidence` was built on a gridded product that counts absences as records.
+
+## Setup
+
+```{r}
+#| label: setup
+#| message: false
+
+librarian::shelf(
+  arrow, DBI, dplyr, duckdb, fs, ggplot2, glue, here, knitr, purrr, readr, scales, stringr, terra, tibble, tidyr, quiet = TRUE)
+options(readr.show_col_types = FALSE, dplyr.summarise.inform = FALSE)
+source(here("libs/paths.R"))      # dir_big, spp_db
+source(here("libs/vars.R"))       # .flag()
+source(here("libs/occ_qc.R"))     # snapshot locations, dataset method classes
+source(here("libs/og_points.R"))  # ogp_*: scans, record rules, tiers, point files
+
+# parameters ----
+redo       <- .flag("REDO_OG_POINTS")              # rebuild everything, the two scans included
+redo_rules <- redo || .flag("OGP_REDO_RULES")      # rebuild from the cached scans
+no_fetch   <- .flag("OGP_NO_FETCH")
+mem_gb     <- Sys.getenv("BUILD_MEMORY_GB", "12")
+n_thr      <- Sys.getenv("BUILD_THREADS", "8")
+gbif_snap  <- Sys.getenv("OGP_GBIF_SNAPSHOT", "2026-12-01")
+min_share  <- 0.033   # a record piece is strong when it holds >= 3.3 % of the species' record cells (explore_range_evidence)
+min_fit    <- 30      # the pipeline's floor for a standard model ...
+min_esm    <- 10      # ... and for an ensemble of small models
+
+# paths ----
+dir_re  <- path_expand(glue("{dir_big}/explore/range_evidence"))
+dir_qc  <- path_expand(glue("{dir_big}/explore/occ_qc"))
+dir_og  <- path_expand(glue("{dir_big}/og_points"))
+dir_tmp <- path_expand(glue("{dir_big}/tmp_explore"))
+dir_in  <- path_expand(Sys.getenv("OG_INPUTS_GAPFILL", "~/_big/sdm/og_inputs/gapfill"))
+dir_sdm <- path_expand(Sys.getenv("OG_SDM_REPO", "~/Github/iobis/mpaeu_sdm"))
+f_sg    <- path_expand(glue("{dir_big}/speciesgrids_global05.duckdb"))
+f_base  <- glue("{dir_sdm}/data/env/current/thetao_baseline_depthsurf_mean.tif")   # the layer mp_standardize takes as its base
+f_tier0 <- here("data/explore/range_evidence_species_piece.csv.gz")
+f_verd  <- here("data/explore/occ_qc_datasets.csv")
+f_trial <- here("data/og/trial_species.csv")
+dir_out <- here("data/og")
+dir_create(c(glue("{dir_og}/scan/obis"), dir_tmp, dir_in, dir_out))
+stopifnot(
+  "caches of explore_range_evidence.qmd not found (render it first)" = all(file_exists(glue("{dir_re}/{c('grid05', 'taxa', 'occ05')}.parquet"))),
+  "speciesgrids_global05.duckdb not found"                          = file_exists(f_sg),
+  "the pipeline's base layer not found (scripts/og/fetch_pipeline_data.sh)" = file_exists(f_base),
+  "dataset verdicts not found (render explore_occurrence_qc.qmd)"   = file_exists(f_verd))
+
+con <- dbConnect(duckdb())
+for (q in c(
+  glue("SET memory_limit='{mem_gb}GB'"), glue("SET threads={n_thr}"), glue("SET temp_directory='{dir_tmp}'"),
+  "SET preserve_insertion_order=false", "INSTALL httpfs", "LOAD httpfs", "SET s3_region='us-east-1'",
+  glue("ATTACH '{f_sg}' AS sg (READ_ONLY)"), glue("ATTACH '{path_expand(spp_db)}' AS spp (READ_ONLY)"))) dbExecute(con, q)
+cache <- \(name) glue("{dir_og}/{name}.parquet")
+tbl_cache <- function(name, sql, force = FALSE) {
+  if (force || redo || !file_exists(cache(name))) dbExecute(con, glue("COPY ({sql}) TO '{cache(name)}' (FORMAT parquet)"))
+  dbExecute(con, glue("CREATE OR REPLACE VIEW {name} AS SELECT * FROM '{cache(name)}'"))
+  invisible(name)
+}
+q   <- \(sql) dbGetQuery(con, glue(sql, .envir = parent.frame())) |> as_tibble()
+pct <- \(x, d = 1) ifelse(is.na(x), "", paste0(formatC(100 * x, format = "f", digits = d), "%"))
+big <- \(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+```
+
+## Species
+
+The scans read every species of the US universe and every taxon with an IUCN range, as the two explore notebooks
+did. Point files are written for the gap-fill species (no suitability model yet) and for the trial species, which
+add a few species OBIS has published so the two can be compared.
+
+```{r}
+#| label: species
+
+for (v in c("grid05", "taxa", "occ05")) dbExecute(con, glue("CREATE OR REPLACE VIEW {v} AS SELECT * FROM '{dir_re}/{v}.parquet'"))
+tbl_cache("sp", "
+  SELECT aphia, species, sp_cat, cls, in_universe, tier, has_iucn FROM taxa
+  UNION ALL
+  SELECT aphia, species, sp_cat, \"class\" AS cls, TRUE, tier, has_iucn FROM sg.us WHERE aphia NOT IN (SELECT aphia FROM taxa)")
+# every name a species goes by: the GBIF snapshot has no AphiaID
+tbl_cache("sp_names", "
+  SELECT DISTINCT aphia, species FROM (SELECT aphia, species FROM taxa UNION ALL SELECT aphia, species FROM sg.us) WHERE species IS NOT NULL")
+trial <- read_csv(f_trial)
+dbWriteTable(con, "trial", trial, temporary = TRUE, overwrite = TRUE)
+stopifnot("a trial species is not among the scanned species" = all(trial$aphia %in% q("SELECT aphia FROM sp")$aphia))
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE target AS
+  SELECT s.aphia, s.species, s.sp_cat, s.tier, s.has_iucn, (s.tier LIKE 'og tier%') AS gap_fill, (t.aphia IS NOT NULL) AS is_trial
+  FROM sp s LEFT JOIN trial t USING (aphia)
+  WHERE (s.tier LIKE 'og tier%' AND s.sp_cat NOT IN ('reptile', 'amphibian')) OR t.aphia IS NOT NULL")
+q("SELECT count(*) AS scanned, (SELECT count(*) FROM target WHERE gap_fill) AS gap_fill, (SELECT count(*) FROM target WHERE is_trial) AS trial,
+          (SELECT count(*) FROM target WHERE is_trial AND NOT gap_fill) AS trial_with_a_published_model FROM sp") |>
+  kable(format.args = list(big.mark = ","))
+trial |> left_join(q("SELECT aphia, species, sp_cat, tier, has_iucn FROM target"), by = "aphia") |>
+  select(species, common, group = sp_cat, tier, `IUCN range` = has_iucn, stresses = stress, why) |>
+  kable(caption = "The trial species and the rule each one stresses.")
+```
+
+## The scan
+
+One pass over each snapshot, one row per species × dataset × 0.05° cell × year × the fields the rules read. The SQL
+is in `libs/og_points.R`.
+
+```{r}
+#| label: scan
+
+f_sp <- cache("sp"); f_names <- cache("sp_names")
+for (x in c(0:9, letters[1:6])) {
+  f <- glue("{dir_og}/scan/obis/part_{x}.parquet")
+  if (redo || !file_exists(f)) {
+    f_tmp <- glue("{dir_og}/scan/obis/part_{x}.tmp.parquet")
+    dbExecute(con, ogp_obis_scan_sql(glue("'{OQ_OBIS_S3}/{x}*.parquet'"), f_sp, f_tmp)); file_move(f_tmp, f)
+  }
+}
+f_gbif <- glue("{dir_og}/scan/gbif.parquet")
+if (redo || !file_exists(f_gbif)) {
+  f_tmp <- glue("{dir_og}/scan/gbif.tmp.parquet")
+  dbExecute(con, ogp_gbif_scan_sql(glue("'{OQ_GBIF_S3}/{gbif_snap}/occurrence.parquet/*'"), f_names, f_tmp)); file_move(f_tmp, f_gbif)
+}
+dbExecute(con, glue("
+  CREATE OR REPLACE VIEW pt AS
+  SELECT 'obis' AS src, * FROM '{dir_og}/scan/obis/part_*.parquet' UNION ALL BY NAME SELECT 'gbif' AS src, * FROM '{f_gbif}'"))
+q("SELECT src AS source, sum(n) AS records, sum(n) FILTER (absence) AS absences, count(DISTINCT aphia) AS species, count(DISTINCT dataset) AS datasets,
+          count(*) AS rows FROM pt GROUP BY 1 ORDER BY 1") |>
+  kable(format.args = list(big.mark = ","), caption = "Records of the scanned species with coordinates.")
+```
+
+## A rule for every record
+
+Each scan row takes the first rule that removes it. The dataset fields come from the description caches of
+`explore_occurrence_qc` (method class, DNA-derived or not) and from its verdicts
+(`data/explore/occ_qc_datasets.csv`, the datasets flagged at 20 % far outside the ranges and twice what their
+species do elsewhere).
+
+```{r}
+#| label: rules
+
+ds <- ogp_datasets(dir_qc)
+dbWriteTable(con, "ds", ds, temporary = TRUE, overwrite = TRUE)
+dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE verdict AS SELECT src, dataset FROM read_csv('{f_verd}') WHERE verdict = 'flagged'"))
+rule_tbl <- \(name, min_year) tbl_cache(name, force = redo_rules, sql = glue("
+  SELECT p.src, p.aphia, p.dataset, p.ix, p.iy, p.yr, p.absence, {ogp_rule_sql(min_year)} AS rule, ({OGP_DEFAULT_SQL}) AS in_default,
+         (coalesce(d.dna_ds, FALSE) OR p.rec_dna OR coalesce(d.method, '') = 'edna') AS is_dna, p.n, p.n_date
+  FROM pt p
+  LEFT JOIN ds d ON d.src = p.src AND d.dataset = p.dataset
+  LEFT JOIN verdict v ON v.src = p.src AND v.dataset = p.dataset"))
+rule_tbl("pt_rule", 1950)
+RULES <- ogp_rules(1950)
+eff <- q("SELECT r.rule, sum(r.n) AS records, count(DISTINCT r.aphia) AS species FROM pt_rule r JOIN target t USING (aphia) WHERE t.gap_fill GROUP BY 1")
+bind_rows(RULES |> select(rule, label), tibble(rule = "keep", label = "kept as presences")) |> left_join(eff, by = "rule") |>
+  mutate(across(c(records, species), \(x) coalesce(as.numeric(x), 0)), share = pct(records / sum(records)), across(c(records, species), big)) |>
+  select(rule = label, records, share, species) |>
+  kable(align = "lrrr", caption = "Records of the gap-fill species by the first rule that removes them (OBIS and GBIF together; a dataset in both sources counts twice).")
+write_csv(bind_rows(RULES |> select(rule, label, sql), tibble(rule = "keep", label = "kept as presences", sql = "")) |> left_join(eff, by = "rule"),
+          glue("{dir_out}/points_rules.csv"))
+```
+
+## What the OBIS pipeline does with an absence
+
+By the code, `obissdm::mp_standardize()` never removes absences: it drops fossils, living specimens and records
+before 1950, removes duplicates, and takes every remaining record's cell as a point. It writes an `absence_points`
+row only for an absence whose cell no kept record shares, and an absence record is itself a kept record. Read
+alone, that says a survey that looked for the species and did not find it becomes a presence. OBIS's own point
+files say something narrower, so the check comes first: for the seven species fitted in October the published
+files are on disk, and each cell of this scan is looked up in them.
+
+```{r}
+#| label: default-check
+
+f_pub <- dir_ls(glue("{dir_sdm}/data/species"), glob = "*.parquet")
+pub <- map_dfr(f_pub, \(f) read_parquet(f) |>
+                 transmute(aphia = as.integer(taxonID), is_abs = data_type == "absence_points",
+                           ix = as.integer(floor((decimalLongitude + 180) * 20)), iy = as.integer(floor((decimalLatitude + 90) * 20)))) |> distinct()
+dbWriteTable(con, "pub", pub, temporary = TRUE, overwrite = TRUE)
+# compared on records to 2022: the published files were built from earlier exports
+chk_pub <- q("
+  WITH c AS (SELECT aphia, ix, iy, bool_or(NOT absence) AS pres, bool_or(absence AND src = 'obis') AS abs_obis
+             FROM pt_rule WHERE in_default AND yr <= 2022 AND aphia IN (SELECT DISTINCT aphia FROM pub) GROUP BY 1, 2, 3),
+  k AS (SELECT *, CASE WHEN pres THEN 'a presence record' WHEN abs_obis THEN 'absences only, one of them in OBIS' ELSE 'absences only, GBIF alone' END AS kind FROM c)
+  SELECT kind, count(*) AS cells, count(*) FILTER (pf.aphia IS NOT NULL) AS in_fit, count(*) FILTER (pa.aphia IS NOT NULL) AS in_abs
+  FROM k LEFT JOIN (SELECT DISTINCT aphia, ix, iy FROM pub WHERE NOT is_abs) pf USING (aphia, ix, iy)
+         LEFT JOIN (SELECT DISTINCT aphia, ix, iy FROM pub WHERE is_abs) pa USING (aphia, ix, iy) GROUP BY 1 ORDER BY 1")
+chk_pub |> mutate(share = pct(in_fit / cells)) |>
+  transmute(`the cell holds` = kind, cells = big(cells), `among OBIS's fit or evaluation points` = big(in_fit), share, `among OBIS's absence points` = big(in_abs)) |>
+  kable(align = "lrrrr", caption = "Cells of this scan (seven species, records to 2022) looked up in OBIS's published point files.")
+pub_share <- \(k) chk_pub$in_fit[chk_pub$kind == k] / chk_pub$cells[chk_pub$kind == k]
+```
+
+- A cell where OBIS itself flags an absence and no source holds a presence is in OBIS's fit points
+  `r pct(pub_share("absences only, one of them in OBIS"))` of the time, against
+  `r pct(pub_share("a presence record"))` for a cell with a presence. The same cells are not among its absence
+  points either, so those absences were not used at all. The likely reason (not checked against OBIS's inputs,
+  which are not published): the export its files were built from did not carry absence records, and the pipeline
+  removes the GBIF copy of an OBIS dataset as a duplicate.
+- A cell where only GBIF holds an absence (a zero count or "not detected" in a dataset that is not in OBIS) is in
+  OBIS's fit points `r pct(pub_share("absences only, GBIF alone"))` of the time: **these do become presences**.
+
+The default arm of the trial follows the files, not the reading of the code: OBIS-flagged absences are left out,
+and a GBIF absence is a point unless OBIS flags an absence in the same cell.
+
+```{r}
+#| label: default-absences
+
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE obis_abs AS SELECT DISTINCT aphia, ix, iy FROM pt_rule WHERE src = 'obis' AND absence")
+DEFAULT_WHERE <- "r.in_default AND (NOT r.absence OR (r.src = 'gbif' AND NOT EXISTS (SELECT 1 FROM obis_abs o WHERE o.aphia = r.aphia AND o.ix = r.ix AND o.iy = r.iy)))"
+dflt <- q("
+  WITH c AS (SELECT r.aphia, r.ix, r.iy, bool_or(NOT r.absence) AS has_presence
+             FROM pt_rule r JOIN target t USING (aphia) WHERE {DEFAULT_WHERE} GROUP BY 1, 2, 3)
+  SELECT t.is_trial, t.gap_fill, c.aphia, count(*) AS cells, count(*) FILTER (NOT has_presence) AS absence_only
+  FROM c JOIN target t USING (aphia) GROUP BY ALL")
+dflt |> filter(gap_fill) |>
+  summarise(species = n(), species_touched = sum(absence_only > 0), species_half = sum(absence_only >= 0.5 * cells),
+            species_under_floor = sum(cells >= min_fit & cells - absence_only < min_fit), cells = sum(cells), absence_only = sum(absence_only)) |>
+  mutate(share = pct(absence_only / cells), across(where(is.numeric), big)) |>
+  select(`gap-fill species with a point` = species, `cells the default takes as presences` = cells, `of them, GBIF absences only` = absence_only, share,
+         `species with such a cell` = species_touched, `species where they are half the cells or more` = species_half,
+         `species that reach 30 cells only with them` = species_under_floor) |>
+  kable(align = "r", caption = "Cells (0.05 degree) the OBIS default takes as presences of the gap-fill species, and how many rest on GBIF absence records alone.")
+trial |> select(aphia, common) |> left_join(dflt |> select(aphia, cells, absence_only), by = "aphia") |>
+  mutate(share = pct(absence_only / cells), across(c(cells, absence_only), big)) |> select(-aphia) |>
+  kable(align = "lrrr", caption = "The same for the trial species.")
+```
+
+## Cells on the pipeline's grid
+
+A point is the centre of a 0.05° cell that has a value on the pipeline's base layer. A cell on land is moved to a
+valid neighbour as `mp_standardize` moves it (one cell, queen's case) and dropped when it has none. The two outlier
+steps of `mp_standardize` (an isolation forest on geographic distance and a deviation test on depth, each removing
+at most 1 % of a species' points) are **not** reproduced in either arm: they need a set of distance layers OBIS has
+not published and a call per species to OBIS's lookup service. Records outside a species' fitting area fall on
+masked cells and are dropped by the pipeline itself.
+
+```{r}
+#| label: cells
+
+base <- rast(f_base)
+if (redo_rules || !file_exists(cache("snap"))) {
+  cells <- q("SELECT DISTINCT r.ix, r.iy FROM pt_rule r JOIN target t USING (aphia) WHERE r.rule IN ('keep', 'year', 'absence') OR r.in_default")
+  write_parquet(ogp_snap_land(cells$ix, cells$iy, base), cache("snap"))
+}
+dbExecute(con, glue("CREATE OR REPLACE VIEW snap AS SELECT * FROM '{cache('snap')}'"))
+q("SELECT count(*) AS cells, count(*) FILTER (ix2 = ix AND iy2 = iy) AS on_the_grid, count(*) FILTER (ix2 IS NOT NULL AND (ix2 <> ix OR iy2 <> iy)) AS moved_to_a_neighbour,
+          count(*) FILTER (ix2 IS NULL) AS dropped_as_land FROM snap") |> kable(format.args = list(big.mark = ","))
+```
+
+## Points per species
+
+Three sets of points. `rules` is what the run reads. `default` is what OBIS's published files show its pipeline keeping (the check above), for the
+side-by-side trial. `rules1980` moves the year floor to 1980, the test asked for in the launch brief. One dataset
+per species is held out for evaluation as `mp_standardize` holds it out.
+
+```{r}
+#| label: points
+
+rule_tbl("pt_rule1980", 1980)
+arm_cells <- \(tbl, where, who) glue("
+  SELECT r.aphia, r.src || ':' || coalesce(r.dataset, 'NODATA') AS uid, s.ix2 AS ix, s.iy2 AS iy, min(r.yr) AS yr_min, max(r.yr) AS yr_max
+  FROM {tbl} r JOIN target t USING (aphia) JOIN snap s USING (ix, iy)
+  WHERE ({where}) AND ({who}) AND s.ix2 IS NOT NULL GROUP BY ALL")
+ARMS <- tribble(
+  ~arm,        ~tbl,          ~where,          ~who,
+  "rules",     "pt_rule",     "r.rule = 'keep'", "TRUE",
+  "rules1980", "pt_rule1980", "r.rule = 'keep'", "t.is_trial",
+  "default",   "pt_rule",     DEFAULT_WHERE,     "t.is_trial")
+pts_sum <- pmap_dfr(ARMS, \(arm, tbl, where, who) {
+  dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE arm_cells AS {arm_cells(tbl, where, who)}"))
+  dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE arm_pts AS {ogp_points_sql('arm_cells')}"))
+  d <- q("SELECT p.*, s.species FROM arm_pts p JOIN sp s USING (aphia)")
+  n <- ogp_write_species(d, glue("{dir_in}/pts_{arm}"))
+  message(arm, ": ", big(n), " species files")
+  d |> group_by(aphia) |> summarise(n_fit = sum(data_type == "fit_points"), n_eval = sum(data_type == "eval_points"), eval_dataset = first(na.omit(dataset_sel))) |> mutate(arm = arm)
+})
+tgt <- q("SELECT * FROM target")
+pts_wide <- tgt |> left_join(pts_sum |> select(aphia, arm, n_fit) |> pivot_wider(names_from = arm, values_from = n_fit, names_prefix = "fit_"), by = "aphia") |>
+  left_join(pts_sum |> filter(arm == "rules") |> select(aphia, n_eval, eval_dataset), by = "aphia") |>
+  mutate(fit_rules = coalesce(fit_rules, 0L), path = case_when(fit_rules >= min_fit ~ "standard model", fit_rules >= min_esm ~ "small-model ensemble", TRUE ~ "too few points"))
+pts_wide |> filter(gap_fill) |> count(group = sp_cat, path) |> pivot_wider(names_from = path, values_from = n, values_fill = 0) |>
+  bind_rows(pts_wide |> filter(gap_fill) |> count(path) |> pivot_wider(names_from = path, values_from = n) |> mutate(group = "all")) |>
+  kable(format.args = list(big.mark = ","), caption = glue("Gap-fill species by the model their filtered fit points allow ({min_fit} cells for a standard model, {min_esm} for an ensemble of small models)."))
+trial |> select(aphia, common) |> left_join(pts_wide |> select(aphia, fit_default, fit_rules, fit_rules1980, n_eval), by = "aphia") |>
+  mutate(kept = pct(fit_rules / fit_default, 0)) |> select(-aphia) |>
+  kable(format.args = list(big.mark = ","), align = "lrrrrr", caption = "Fit points (0.05 degree cells) of the trial species in each set, and the evaluation points held out under the rules.")
+```
+
+## Trusted absences
+
+An absence is kept when its dataset also records the species present under the rules and the record is not
+DNA-derived. The cells are written beside the points, with the number of survey dates behind each, and are not
+read by the fit: their first use is to score the finished models.
+
+```{r}
+#| label: absences
+
+dbExecute(con, "
+  CREATE OR REPLACE TEMP TABLE abs_cells AS
+  WITH ok AS (SELECT DISTINCT aphia, src, dataset FROM pt_rule WHERE rule = 'keep'),
+       pres AS (SELECT DISTINCT r.aphia, s.ix2 AS ix, s.iy2 AS iy FROM pt_rule r JOIN snap s USING (ix, iy) WHERE r.rule = 'keep' AND s.ix2 IS NOT NULL)
+  SELECT r.aphia, r.ix, r.iy, min(r.yr) AS min_year, max(r.yr) AS max_year, sum(r.n_date) AS n_date, count(DISTINCT r.dataset) AS n_dataset
+  FROM pt_rule r JOIN target t USING (aphia) JOIN ok USING (aphia, src, dataset) JOIN snap s USING (ix, iy)
+  LEFT JOIN pres p ON p.aphia = r.aphia AND p.ix = r.ix AND p.iy = r.iy
+  WHERE r.rule = 'absence' AND NOT r.is_dna AND r.yr >= 1950 AND s.ix2 = r.ix AND s.iy2 = r.iy AND p.aphia IS NULL
+  GROUP BY ALL")
+ab <- q("SELECT a.*, s.species FROM abs_cells a JOIN sp s USING (aphia)") |>
+  mutate(decimalLongitude = -180 + (ix + 0.5) * OGP_RES, decimalLatitude = -90 + (iy + 0.5) * OGP_RES)
+dir_create(glue("{dir_in}/absence")); file_delete(dir_ls(glue("{dir_in}/absence"), glob = "*.parquet"))
+for (g in split(ab, ab$aphia))
+  write_parquet(g |> transmute(decimalLongitude, decimalLatitude, data_type = "absence_points", taxonID = as.integer(aphia), species,
+                               min_year = as.integer(min_year), max_year = as.integer(max_year), n_date = as.integer(n_date), n_dataset = as.integer(n_dataset)),
+                glue("{dir_in}/absence/key={g$aphia[1]}.parquet"))
+ab_sum <- ab |> group_by(aphia) |> summarise(n_absence = n(), n_absence_2dates = sum(n_date >= 2))
+pts_wide <- pts_wide |> left_join(ab_sum, by = "aphia") |> mutate(across(c(n_absence, n_absence_2dates), \(x) coalesce(x, 0L)))
+pts_wide |> filter(gap_fill) |> summarise(species = n(), with_absences = sum(n_absence > 0), with_10 = sum(n_absence >= 10), with_50 = sum(n_absence >= 50),
+                                          absence_cells = sum(n_absence), on_two_dates_or_more = sum(n_absence_2dates)) |>
+  kable(format.args = list(big.mark = ","), caption = "Trusted absence cells (0.05 degree, no kept presence in the cell) of the gap-fill species.")
+```
+
+## Fitting area and map area
+
+The tier rule of `explore_range_evidence` (`ogp_tier_sql()`), fed with the filtered presence cells in place of the
+gridded product. First the function is checked against the committed table: given the notebook's own record cells
+it must return the same tier for every species × piece.
+
+```{r}
+#| label: tiers
+
+dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE piece_adj AS {ogp_adj_sql('grid05')}"))
+dbExecute(con, glue("CREATE OR REPLACE TEMP TABLE tier0 AS SELECT * FROM read_csv('{f_tier0}')"))
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE lists AS SELECT aphia, piece, f, w, us_poly, iucn FROM tier0")
+# the check: the notebook's record cells (occ05) through the function
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE rec0 AS SELECT o.aphia, g.piece, count(*) AS n FROM occ05 o JOIN grid05 g USING (idx) WHERE g.piece IS NOT NULL AND o.aphia IN (SELECT aphia FROM tier0) GROUP BY 1, 2")
+chk <- q("WITH n AS ({ogp_tier_sql('rec0', 'lists', 'piece_adj', min_share, 'all')})
+          SELECT count(*) AS rows, count(*) FILTER (n.tier IS DISTINCT FROM o.tier) AS differ FROM tier0 o FULL JOIN n USING (aphia, piece)")
+stopifnot("ogp_tier_sql() does not reproduce range_evidence_species_piece.csv.gz" = chk$differ == 0)
+
+# the filtered presence cells at 0.5 degrees -> pieces
+dbExecute(con, glue("
+  CREATE OR REPLACE TEMP TABLE rec AS
+  WITH c AS (SELECT DISTINCT r.aphia, (359 - r.iy // 10) * 720 + r.ix // 10 + 1 AS idx FROM pt_rule r JOIN target t USING (aphia) WHERE r.rule = 'keep')
+  SELECT c.aphia, g.piece, count(*) AS n FROM c JOIN grid05 g USING (idx) WHERE g.piece IS NOT NULL GROUP BY 1, 2"))
+dbExecute(con, "CREATE OR REPLACE TEMP TABLE lists_t AS SELECT l.* FROM lists l JOIN target t USING (aphia)")
+m_all   <- q("{ogp_tier_sql('rec', 'lists_t', 'piece_adj', min_share, 'all')}")
+m_trial <- q("WITH m AS ({ogp_tier_sql('rec', 'lists_t', 'piece_adj', min_share, 'us_poly')}) SELECT m.* FROM m JOIN target t USING (aphia) WHERE t.is_trial")
+write_csv(m_all   |> arrange(aphia, piece), glue("{dir_in}/m_pieces.csv"))
+write_csv(m_trial |> arrange(aphia, piece), glue("{dir_in}/m_pieces_trial.csv"))
+m_sum <- m_all |> group_by(aphia) |> summarise(n_record_pieces = sum(r), n_background = sum(background), n_mask = sum(mask), n_stray = sum(tier == "stray_record"))
+pts_wide <- pts_wide |> left_join(m_sum, by = "aphia")
+old <- q("SELECT aphia, count(*) FILTER (background) AS bg_old, count(*) FILTER (r) AS rec_old FROM tier0 GROUP BY 1")
+pts_wide |> filter(gap_fill, fit_rules > 0) |> left_join(old, by = "aphia") |>
+  summarise(species = n(), record_pieces_before = median(rec_old, na.rm = TRUE), record_pieces_now = median(n_record_pieces, na.rm = TRUE),
+            background_before = median(bg_old, na.rm = TRUE), background_now = median(n_background, na.rm = TRUE), mask_now = median(n_mask, na.rm = TRUE),
+            fewer_record_pieces = pct(mean(n_record_pieces < rec_old, na.rm = TRUE)), smaller_background = pct(mean(n_background < bg_old, na.rm = TRUE)),
+            no_background = sum(coalesce(n_background, 0L) == 0)) |>
+  kable(format.args = list(big.mark = ","), align = "r",
+        caption = glue("{big(chk$rows)} species x piece rows of the committed table reproduced exactly. Gap-fill species with a kept point: pieces with a record, in the background and in the mask (medians), before (gridded product, absences counted) and now (filtered presences)."))
+trial |> select(aphia, common) |>
+  left_join(m_all |> group_by(aphia) |> summarise(record_pieces = sum(r), background = sum(background), mask = sum(mask), stray = sum(tier == "stray_record")), by = "aphia") |>
+  left_join(m_trial |> group_by(aphia) |> summarise(`background, range held out` = sum(background)), by = "aphia") |> select(-aphia) |>
+  kable(caption = "Trial species: pieces with a kept record, in the background, in the mask, and left out as stray; and the background when the IUCN range is held out (the table the trial fits with).")
+```
+
+## Species list and habitat for the pipeline
+
+The pipeline reads a species list (for the group that sets the predictors) and a habitat table (for the depth of
+the layers). Both are written in OBIS's layout: OBIS's own row where a species has one, WoRMS taxonomy otherwise.
+The habitat of the new trial species is looked up once with the pipeline's own function
+(`obissdm::mp_get_ecoinfo()`: SeaLifeBase, FishBase, then WoRMS) and kept in `data/og/trial_ecoinfo.csv`. **The
+habitat of the other gap-fill species is not looked up yet**: at one request a second that is a job of some hours,
+to run before the first wave.
+
+```{r}
+#| label: species-list
+
+f_list0 <- dir_ls(glue("{dir_sdm}/data"), regexp = "all_splist_[0-9]+\\.csv$") |> sort() |> last()
+list0   <- read_csv(f_list0, guess_max = 1e5)
+eco0    <- read_csv(glue("{dir_sdm}/data/species_ecoinfo.csv"))
+worms   <- q("SELECT w.taxonID AS aphia, w.scientificName, w.kingdom, w.phylum, w.\"class\", w.\"order\", w.family, w.genus
+              FROM spp.worms w JOIN target t ON t.aphia = w.taxonID")
+new <- tgt |> filter(!aphia %in% list0$taxonID) |> left_join(worms, by = "aphia") |>
+  transmute(AphiaID = aphia, scientificName = coalesce(scientificName, species),
+            kingdom = coalesce(kingdom, if_else(sp_cat == "primary_producer", "Plantae", "Animalia")),   # a species missing from the WoRMS table: the group needs only the kingdom
+            phylum, class, order, family, genus, valid_AphiaID = aphia, valid_name = coalesce(scientificName, species), taxonID = aphia)
+splist <- bind_rows(list0 |> filter(taxonID %in% tgt$aphia), new)
+stopifnot(all(tgt$aphia %in% splist$taxonID), !anyDuplicated(splist$taxonID))
+write_csv(splist, glue("{dir_in}/all_splist_gapfill.csv"), na = "NA")
+
+f_eco <- glue("{dir_out}/trial_ecoinfo.csv")
+need  <- setdiff(trial$aphia, c(eco0$taxonID, if (file_exists(f_eco)) read_csv(f_eco)$taxonID))
+if (length(need) > 0) {
+  stopifnot("habitat of new trial species not cached and OGP_NO_FETCH is set" = !no_fetch)
+  got <- obissdm::mp_get_ecoinfo(species_list = need, outfile = NULL, return_table = TRUE, show_progress = FALSE) |> mutate(flag = 0L)
+  write_csv(bind_rows(if (file_exists(f_eco)) read_csv(f_eco), got), f_eco)
+}
+eco <- bind_rows(eco0, read_csv(f_eco)) |> distinct(taxonID, .keep_all = TRUE)
+write_csv(eco, glue("{dir_in}/species_ecoinfo.csv"))
+trial |> select(aphia, common) |> left_join(eco, by = c("aphia" = "taxonID")) |>
+  left_join(splist |> transmute(aphia = taxonID, kingdom, class), by = "aphia") |> select(common, kingdom, class, habitat = mode_life) |>
+  kable(caption = "Trial species: the taxonomy that sets the predictor group and the habitat that sets the depth of the layers (benthic and demersal read bottom layers, the rest surface layers).")
+```
+
+## What was written
+
+```{r}
+#| label: outputs
+
+write_csv(pts_wide |> arrange(aphia), glue("{dir_out}/points_summary.csv"))
+tibble(path = c("pts_rules", "pts_rules1980", "pts_default", "absence")) |>
+  mutate(files = map_int(path, \(p) length(dir_ls(glue("{dir_in}/{p}"), glob = "*.parquet"))),
+         size  = map_chr(path, \(p) format(sum(file_size(dir_ls(glue("{dir_in}/{p}"), glob = "*.parquet"))))), path = glue("{dir_in}/{path}/")) |>
+  bind_rows(tibble(path = glue("{dir_in}/{c('m_pieces.csv', 'm_pieces_trial.csv', 'all_splist_gapfill.csv', 'species_ecoinfo.csv')}")) |>
+              mutate(files = 1L, size = map_chr(path, \(p) format(file_size(p))))) |>
+  kable(align = "lrr")
+```
+
+## How a run reads it
+
+`scripts/og/run_trial.sh` sets these for one arm; unset, the pipeline runs as OBIS wrote it.
+
+| variable | rules arm | default arm |
+|---|---|---|
+| `OG_SPECIES_DATASET` | `pts_rules/` | `pts_default/` |
+| `OG_SPECIES_LIST` | `all_splist_gapfill.csv` | the same |
+| `OG_ECOINFO` | `species_ecoinfo.csv` | the same |
+| `OG_M_FROM` | `m_pieces_trial.csv` (trial) or `m_pieces.csv` (the run) | unset: realms that hold a record, plus those within 0.2° of one |
+| `OG_M_PIECES` | `range_evidence_pieces.gpkg` | unset |
+
+## Limits
+
+- The outlier steps of `mp_standardize` are not reproduced (see above); both arms lack them.
+- The duplicate test of `mp_standardize` (one record per ~1 km geohash and year) is not reproduced; it does not change
+  which cells hold a point, only how many cells each dataset holds when the evaluation dataset is chosen.
+- A dataset published to both OBIS and GBIF counts as two datasets when the evaluation dataset is chosen.
+- GBIF records join by species name (every name variant the two species lists hold), not by AphiaID.
+- The lists (`f`, `w`), the US polygons and the IUCN flag of the tier table come from the committed table of
+  `explore_range_evidence`; only the record evidence is rebuilt here.
+- Farmed animals leave by the remarks rule and the flagged datasets only; no dataset is removed for being an
+  aquaculture dataset by its title.
+- The rules live in `libs/og_points.R`, not yet in `msens` with tests (step 7 of the launch brief).
+
+```{r}
+#| label: teardown
+#| include: false
+
+dbDisconnect(con, shutdown = TRUE)
+```
