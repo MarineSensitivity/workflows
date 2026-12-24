@@ -1,0 +1,179 @@
+---
+title: "Publish the IUCN ranges to the store: tiles for maps, tables for analysis"
+editor_options:
+  chunk_output_type: console
+format:
+  html:
+    include-in-header:
+      text: '<meta name="robots" content="noindex, nofollow">'
+---
+
+`ingest_iucnredlist.org_ranges.qmd` builds the ranges; this notebook puts them on the storage host (R2) with their categories
+(Ben, 2026-12-24). They are **not listed** in STAC or the Data catalog and no release points at them yet: v7 to v11 keep the files
+they were built with, and v12 takes these. The Red List terms (v3, section 4) restrict reposting, so the polygons themselves
+(GeoParquet as delivered) stay on the build machine.
+
+| under `marine-atlas/ranges/rng_iucn/` | what it is |
+|:--|:--|
+| `pmtiles/{id}_{key}.pmtiles` | one map file per species, layer `rng_iucn`: every part with `presence`, `origin`, `seasonal` (codes and labels) and `in_mask` |
+| `{release}/species.parquet` | one row per assessed taxon: AphiaID, Red List category, assessment, whether it was built and why not, its `pmtiles_url` |
+| `{release}/parts.parquet` | one row per species and code combination: `category`, labels, sea cells and their km² in the whole range and in US waters (`cells.parquet` also holds the land cells) |
+| `{release}/features.parquet` | every attribute IUCN delivered, one row per feature: compiler, year, citation, subspecies, comments; no geometry |
+| `{release}/cells.parquet` | the 0.05° cells of every part, as runs `cell_from` to `cell_to` of the `global05` grid, with `category` and `in_mask` |
+| `latest.json` | the release to read, written last |
+
+**A newer range replaces an older one.** `key` is a fingerprint of the geometry and of every attribute, so a species whose range
+or attributes change gets a new file name, and `species.parquet` names the current one. Nobody can be served an old copy from a cache.
+
+A species' cells in DuckDB, one row per cell:
+
+```sql
+SELECT id, category, unnest(generate_series(cell_from, cell_to)) cell_id
+FROM 'https://storage.oceanmetrics.io/marine-atlas/ranges/rng_iucn/2026-2/cells.parquet' WHERE id = 10030 AND in_mask
+```
+
+`RANGES_PUBLISH=1` uploads, to R2 alone; without it the publisher only lists what it would send.
+
+```{r}
+#| label: setup
+
+librarian::shelf(DBI, dplyr, duckdb, fs, glue, here, jsonlite, knitr, logger, purrr, tibble, quiet = T)
+source(here("libs/paths.R")); source(here("libs/om_publish.R")); source(here("libs/range_category.R"))
+options(scipen = 9)
+rl_ver  <- Sys.getenv("IUCN_RELEASE", "2026-2")
+do_pub  <- identical(Sys.getenv("RANGES_PUBLISH"), "1")
+n_test  <- as.integer(Sys.getenv("RANGES_TEST_N", "0"))              # the tiles of the first n species only; never publishes the tables
+workers <- as.integer(Sys.getenv("RANGES_WORKERS", "6"))
+dir_rng <- path_expand(glue("{dir_derived}/ranges/rng_iucn"))
+stage   <- dir_create(glue("{dir_rng}/publish"))
+dir_tab <- dir_create(glue("{stage}/{rl_ver}")); dir_pmt <- dir_create(glue("{stage}/pmtiles"))
+prefix  <- "marine-atlas/ranges/rng_iucn"; url_base <- glue("{store_base}/{prefix}")
+cite    <- glue("IUCN 2026. The IUCN Red List of Threatened Species. Version {rl_ver}. https://www.iucnredlist.org")
+if (do_pub) stopifnot("the publisher is not usable here" = isTRUE(as.logical(om_publish_ready())))
+
+con <- dbConnect(duckdb())
+walk(c("SET threads = 6", "SET memory_limit = '10GB'", glue("SET temp_directory = '{path_temp()}'"),
+       glue("ATTACH '{dir_rng}/{rl_ver}/ranges.duckdb' AS r (READ_ONLY)"), glue("ATTACH '{dir_derived}/v11/sdm.duckdb' AS o (READ_ONLY)")), \(s) dbExecute(con, s))
+q  <- function(...) as_tibble(dbGetQuery(con, glue(..., .envir = parent.frame())))
+ex <- function(...) invisible(dbExecute(con, glue(..., .envir = parent.frame())))
+put <- function(name, sql, order, env = parent.frame()) {
+  force(env); sql <- glue(sql, .envir = env)
+  ex("COPY ({sql} ORDER BY {order}) TO '{dir_tab}/{name}.parquet' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 100000, KV_METADATA {{source: '{cite}', grid: 'global05', dataset: 'rng_iucn {rl_ver}'}})")
+}
+```
+
+## Tables
+
+```{r}
+#| label: tables
+
+lbl_sql <- "CASE presence WHEN 1 THEN 'Extant' WHEN 2 THEN 'Probably Extant' WHEN 3 THEN 'Possibly Extant' WHEN 4 THEN 'Possibly Extinct' WHEN 5 THEN 'Extinct' WHEN 6 THEN 'Presence Uncertain' END presence_label,
+           CASE origin WHEN 1 THEN 'Native' WHEN 2 THEN 'Reintroduced' WHEN 3 THEN 'Introduced' WHEN 4 THEN 'Vagrant' WHEN 5 THEN 'Origin Uncertain' END origin_label"
+sp <- q("SELECT * FROM read_parquet('{dir_rng}/{rl_ver}/species.parquet')")
+sp <- sp |> mutate(id = as.integer(id), worms_id = as.integer(worms_id), pmtiles_url = if_else(eligible, glue("{url_base}/pmtiles/{id}_{key}.pmtiles"), NA_character_)) |> select(-fp)
+duckdb_register(con, "sp", sp)
+put("species", "SELECT * FROM sp", "scientific_name, id")
+# the current file of a species only: the store keeps superseded ones
+put("features", "SELECT id_no::INT id, sci_name scientific_name, {range_category_sql()} category, * EXCLUDE (id_no, sci_name, geom, filename) FROM read_parquet('{dir_rng}/store/range/*.parquet', filename = true)
+     WHERE parse_filename(filename, true) IN (SELECT id || '_' || key FROM sp WHERE eligible)", "id, presence, origin, seasonal")
+put("cells", "SELECT id, {range_category_sql()} category, presence, origin, seasonal, from_point, in_mask, cell_from, cell_to FROM r.range_run", "id, presence, origin, seasonal, cell_from")
+# US waters and km² per part, from the runs: running totals over the grid turn a run into two lookups
+ex("CREATE TEMP TABLE cum AS SELECT g.cell_id, sum(coalesce(c.area_km2, 0)) OVER w km2, sum(CASE WHEN c.in_usa THEN c.area_km2 ELSE 0 END) OVER w us_km2, sum(CASE WHEN c.in_usa THEN 1 ELSE 0 END) OVER w us_n, sum(CASE WHEN c.cell_id IS NULL THEN 0 ELSE 1 END) OVER w sea_n
+    FROM (SELECT unnest(generate_series(0, 7200 * 3600))::INT cell_id) g LEFT JOIN o.cell c USING (cell_id) WINDOW w AS (ORDER BY g.cell_id ROWS UNBOUNDED PRECEDING)")
+put("parts", "WITH a AS (
+      SELECT c.id, presence, origin, seasonal, from_point, in_mask,
+        sum(b.sea_n - a.sea_n)::BIGINT n_cells, sum(b.km2 - a.km2) area_km2, sum(b.us_n - a.us_n)::BIGINT n_cells_us, sum(b.us_km2 - a.us_km2) area_us_km2
+      FROM r.range_run c JOIN cum a ON a.cell_id = c.cell_from - 1 JOIN cum b ON b.cell_id = c.cell_to GROUP BY ALL)
+    SELECT a.id, s.scientific_name, {range_category_sql()} category, {lbl_sql}, a.* EXCLUDE (id) FROM a JOIN sp s ON s.id = a.id", "id, presence, origin, seasonal")
+
+p <- \(n) glue("read_parquet('{dir_tab}/{n}.parquet')")
+chk <- q("SELECT (SELECT count(*) FROM {p('cells')}) cells, (SELECT count(*) FROM r.range_run) runs, (SELECT count(*) FROM {p('cells')} WHERE category IS NULL) + (SELECT count(*) FROM {p('features')} WHERE category IS NULL) + (SELECT count(*) FROM {p('parts')} WHERE category IS NULL) no_cat,
+          (SELECT count(DISTINCT id) FROM {p('cells')}) sp_cells, (SELECT count(DISTINCT id) FROM {p('features')}) sp_feat, (SELECT count(DISTINCT id) FROM {p('parts')}) sp_parts,
+          (SELECT count(*) FROM {p('cells')} WHERE in_mask AND category NOT IN ('native', 'possibly extant', 'introduced', 'vagrant')) mask_cat,
+          (SELECT count(*) FROM {p('parts')} WHERE presence_label IS NULL OR origin_label IS NULL OR n_cells IS NULL) no_lbl")
+n_built <- sum(sp$eligible)
+stopifnot("runs were lost" = chk$cells == chk$runs, "a part has no category or label" = chk$no_cat == 0 && chk$no_lbl == 0, "a mask part of an excluded category" = chk$mask_cat == 0,
+          "a built species is missing from a table" = chk$sp_cells == n_built, "features: a built species is missing" = chk$sp_feat == n_built, "parts: a built species is missing" = chk$sp_parts == n_built)
+# the running totals against a plain join, on 25 species
+s25 <- q("SELECT id FROM (SELECT DISTINCT id FROM r.range_run) ORDER BY hash(id) LIMIT 25")$id |> paste(collapse = ",")
+d25 <- q("WITH a AS (SELECT id, presence, origin, seasonal, from_point, in_mask, count(*) n, sum(area_km2) k, count(*) FILTER (in_usa) u FROM r.range_cell JOIN o.cell USING (cell_id) WHERE id IN ({s25}) GROUP BY ALL)
+          SELECT count(*) n, max(abs(a.n - b.n_cells)) dn, max(abs(a.k - b.area_km2) / a.k) dk, max(abs(a.u - b.n_cells_us)) du FROM a JOIN {p('parts')} b USING (id, presence, origin, seasonal, from_point, in_mask)")
+stopifnot("the area totals disagree with a plain join" = d25$n > 20 && d25$dn == 0 && d25$du == 0 && d25$dk < 1e-3)
+q("SELECT category Category, count(DISTINCT id) Species, sum(in_mask::INT) > 0 \"In the mask\", round(sum(area_km2) / 1e6, 1) \"Million km²\", count(DISTINCT id) FILTER (n_cells_us > 0) \"Species in US waters\" FROM {p('parts')} GROUP BY 1 ORDER BY 2 DESC") |>
+  kable(caption = glue("{format(n_built, big.mark = ',')} species. Areas are summed over species."), format.args = list(big.mark = ","))
+```
+
+## Tiles
+
+The map files as built, with new file metadata: the species, the source to cite, and no path of the build machine. The tiles are untouched.
+
+```{r}
+#| label: tiles
+
+todo <- sp |> filter(eligible) |> transmute(id, key, scientific_name, src = glue("{dir_rng}/store/pmtiles/{id}_{key}.pmtiles"), dst = glue("{dir_pmt}/{id}_{key}.pmtiles"))
+if (n_test > 0) todo <- head(todo, n_test)
+stopifnot("a map file was not built" = all(file_exists(todo$src)))
+run <- function(...) { o <- suppressWarnings(system2("pmtiles", c(...), stdout = TRUE, stderr = TRUE)); if (!is.null(attr(o, "status"))) stop(paste(o, collapse = " ")); o }
+# a range of a few metres has no tile at zoom 0, and one along a line has a box without area; `pmtiles verify` refuses both
+fix_header <- function(f) {
+  v <- \() paste(suppressWarnings(system2("pmtiles", c("verify", f), stdout = TRUE, stderr = TRUE)), collapse = " ")
+  o <- v(); if (!grepl("nvalid", o)) return(invisible())
+  h <- fromJSON(paste(system2("pmtiles", c("show", "--header-json", f), stdout = TRUE, stderr = FALSE), collapse = "")); fh <- file_temp(ext = "json"); on.exit(file_delete(fh))
+  set <- \() { write_json(h, fh, auto_unbox = TRUE, digits = 7); run("edit", f, glue("--header-json={fh}")); v() }
+  if (h$bounds[1] >= h$bounds[3] || h$bounds[2] >= h$bounds[4]) { h$bounds <- h$bounds + c(-1, -1, 1, 1) * 1e-4; o <- set() }
+  z <- as.integer(sub(".*min tile z ([0-9]+).*", "\\1", o[grepl("min tile z", o)]))
+  if (length(z)) { h$minzoom <- z; set() }
+  invisible()
+}
+one <- function(i) {
+  x <- todo[i, ]; if (file_exists(x$dst)) return("kept")
+  tmp <- glue("{x$dst}.part"); fm <- file_temp(ext = "json"); on.exit(file_delete(c(fm, tmp)[file_exists(c(fm, tmp))]))
+  m <- fromJSON(paste(system2("pmtiles", c("show", "--metadata", x$src), stdout = TRUE, stderr = FALSE), collapse = ""), simplifyVector = FALSE)
+  m[c("generator_options", "tippecanoe_decisions", "tilestats")] <- NULL
+  m$name <- glue("rng_iucn {x$id} {x$scientific_name}"); m$description <- glue("Range of {x$scientific_name} (IUCN {x$id}), Red List {rl_ver}"); m$attribution <- cite
+  write_json(m, fm, auto_unbox = TRUE); file_copy(x$src, tmp, overwrite = TRUE); run("edit", tmp, glue("--metadata={fm}")); fix_header(tmp); run("verify", tmp); file_move(tmp, x$dst); "made"
+}
+res <- parallel::mclapply(seq_len(nrow(todo)), \(i) tryCatch(one(i), error = \(e) paste("failed:", conditionMessage(e))), mc.cores = workers) |> list_c()
+if (any(bad <- startsWith(res, "failed"))) print(head(tibble(file = path_file(todo$dst[bad]), why = res[bad]), 10))
+stopifnot("a map file failed" = length(res) == nrow(todo) && !any(startsWith(res, "failed")), "a map file is missing" = all(file_exists(todo$dst)))
+old <- setdiff(path_file(dir_ls(dir_pmt)), path_file(todo$dst)); if (n_test == 0 && length(old)) file_delete(path(dir_pmt, old))     # superseded copies in the stage
+leak <- map_lgl(slice_sample(todo, n = min(200, nrow(todo)))$dst, \(f) any(grepl("/Users/|/Volumes/", system2("pmtiles", c("show", "--metadata", f), stdout = TRUE, stderr = FALSE))))
+stopifnot("a path of the build machine is in a map file" = !any(leak))
+log_info("tiles: {sum(res == 'made')} made, {sum(res == 'kept')} kept, {round(sum(as.numeric(file_size(todo$dst))) / 1e9, 2)} GB")
+```
+
+## Upload
+
+```{r}
+#| label: upload
+
+really <- do_pub
+if (!nzchar(Sys.getenv("RCLONE_TRANSFERS"))) Sys.setenv(RCLONE_TRANSFERS = "32", RCLONE_CHECKERS = "32")   # small files: four at a time (the default) took an hour
+write_json(list(dataset = "rng_iucn", release = rl_ver, species = n_built, cite = cite, listed = FALSE,
+                tables = map_chr(set_names(c("species", "parts", "features", "cells")), \(n) glue("{url_base}/{rl_ver}/{n}.parquet")) |> as.list()), glue("{stage}/latest.json"), auto_unbox = TRUE, pretty = TRUE)
+out <- capture.output({
+  om_publish(dir_pmt, glue("{prefix}/pmtiles"), really = really, include = "*.pmtiles", store = "r2", cache_control = "public, max-age=86400")
+  if (n_test == 0) {
+    om_publish(dir_tab, glue("{prefix}/{rl_ver}"), really = really, include = "*.parquet", store = "r2", cache_control = "public, max-age=300")
+    om_publish(glue("{stage}/latest.json"), prefix, really = really, store = "r2", cache_control = "no-cache")
+  }
+})
+cat(tail(out[nzchar(out)], 12), sep = "\n")
+```
+
+```{r}
+#| label: read-back
+
+if (do_pub) {
+  ls_r2 <- map(c("pmtiles", rl_ver), \(d) msens::storage_list(glue("{prefix}/{d}/"))) |> list_rbind()
+  loc   <- bind_rows(tibble(f = as.character(todo$dst), key = glue("{prefix}/pmtiles/{path_file(todo$dst)}")),
+                     if (n_test == 0) { t <- dir_ls(dir_tab, glob = "*.parquet"); tibble(f = as.character(t), key = glue("{prefix}/{rl_ver}/{path_file(t)}")) }) |> mutate(size_local = as.numeric(file_size(f)))
+  cmp   <- left_join(loc, ls_r2, by = "key")
+  stopifnot("a file is not on the store, or another size" = !anyNA(cmp$size) && all(cmp$size == cmp$size_local))
+  stac <- c("https://file.marinesensitivity.org/stac/catalog.json", glue("https://file.marinesensitivity.org/stac/v11/collection.json"), glue("{store_base}/atlas/catalog.json"))
+  hits <- map_lgl(stac, \(u) any(grepl("marine-atlas/ranges/", readLines(u, warn = FALSE), fixed = TRUE)))
+  stopifnot("a catalog lists the ranges" = !any(hits))
+  tibble(`On the store` = c("map files", "tables"), Files = c(sum(grepl("pmtiles$", cmp$key)), sum(grepl("parquet$", cmp$key))), GB = round(c(sum(cmp$size[grepl("pmtiles$", cmp$key)]), sum(cmp$size[grepl("parquet$", cmp$key)])) / 1e9, 2)) |> kable()
+} else cat("Not uploaded (RANGES_PUBLISH unset).")
+dbDisconnect(con, shutdown = TRUE)
+```

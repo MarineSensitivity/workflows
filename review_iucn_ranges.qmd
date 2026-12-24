@@ -17,7 +17,7 @@ kept only inside it, and a species' share is divided by its whole mask.
 #| label: setup
 
 librarian::shelf(DBI, dplyr, duckdb, fs, ggplot2, glue, here, knitr, purrr, readr, sf, stringr, tibble, tidyr, quiet = T)
-source(here("libs/paths.R"))
+source(here("libs/paths.R")); source(here("libs/range_category.R"))
 options(readr.show_col_types = F, scipen = 9, knitr.kable.NA = "")
 
 rl_ver  <- Sys.getenv("IUCN_RELEASE", "2026-2")
@@ -40,11 +40,18 @@ n0 <- function(x) format(x, big.mark = ",", trim = TRUE)
 sp <- q("SELECT * FROM read_parquet('{dir_rng}/{rl_ver}/species.parquet')")     # every assessed taxon, mapped or not
 stopifnot("cod is assessed and unmapped: the species table must hold it" = "Gadus morhua" %in% sp$scientific_name, "no US cells" = q("SELECT count(*) n FROM us")$n > 5e5)
 
-# ordered: a cell in two parts belongs to the first
-part_sql <- "CASE WHEN origin IN (3, 4) THEN CASE origin WHEN 3 THEN 'introduced' ELSE 'vagrant' END
-                  WHEN presence = 3 THEN 'possibly extant' ELSE 'native' END"
-part_col <- c(native = "#2a78d6", `possibly extant` = "#1baf7a", introduced = "#eb6834", vagrant = "#4a3aa7")
+# ONE colour per category on the whole page and in the published tables (libs/range_category.R). The comparison of an old with a
+# new range has its own three, none of them shared, so a colour never means two things. Both sets pass the colour-blind check, all pairs.
+part_sql <- range_category_sql()
+part_col <- RANGE_MASK_COL
+chg_col  <- c(`in both` = "#8a8f98", `only before` = "#e34948", `only now` = "#eda100")
+stopifnot("a colour is used for two categories" = !anyDuplicated(c(part_col, chg_col)))
+swatch   <- function(k, col) glue('<span style="display:inline-block;width:.8em;height:.8em;border-radius:2px;margin-right:.45em;background:{col[k]}"></span>{k}')
 ```
+
+**Colours, the same for every species:** `r paste(swatch(names(part_col), part_col), collapse = " &nbsp; ")`. *Native* includes the
+few parts coded reintroduced or of uncertain origin. The maps of redrawn ranges near the end compare the old range with the new
+one, in three other colours: `r paste(swatch(names(chg_col), chg_col), collapse = " &nbsp; ")`.
 
 ## How many ranges reach US waters
 
@@ -85,7 +92,7 @@ d_parts <- q("
 for (v in c("n_introduced", "n_vagrant", "n_us_introduced", "n_us_vagrant")) if (!v %in% names(d_parts)) d_parts[[v]] <- 0
 d_parts <- d_parts |>
   mutate(added = n_introduced + n_vagrant, us_added = n_us_introduced + n_us_vagrant, times = (n_kept + added) / n_kept) |>
-  left_join(select(sp, id, scientific_name, category), by = "id") |> arrange(desc(us_added), desc(added))
+  left_join(select(sp, id, scientific_name, category), by = "id") |> arrange(desc(us_added), desc(added), scientific_name)
 stopifnot("a species is listed twice" = !anyDuplicated(d_parts$id))
 
 d_parts |> transmute(Species = glue("*{scientific_name}*"), Category = category, `Native cells` = n0(n_kept), Introduced = n0(n_introduced), Vagrant = n0(n_vagrant),
@@ -93,8 +100,45 @@ d_parts |> transmute(Species = glue("*{scientific_name}*"), Category = category,
   kable(align = "llrrrrrr", caption = glue("{nrow(d_parts)} species; {sum(d_parts$us_added > 0)} gain cells in US waters. Ocean cells of 0.05°; land inside a polygon does not count."))
 ```
 
+Each species below has its map, a table of the **area** of each category and links to the interactive Atlas. Areas are of the
+0.05° ocean cells in the mask; where two parts overlap, a cell counts once, in the order of the colour key. **The Atlas shows the
+range in use now, not the new one**: that arrives with v12. `r ver_old` is under review and asks for a sign-in; v7 is public. The
+second link opens the new range in a plain map viewer (pmtiles.io); tick "Inspect features" there and point at a part to read its presence, origin and season.
+
 ```{r}
-#| label: map-functions
+#| label: species-functions
+
+# the species of each release and whether it holds an IUCN range there: a link that asks for a layer the species lacks opens an
+# empty map, so `in=rng_iucn` is written only where the layer exists
+ver_pub <- "v7"
+taxa_of <- function(v) { x <- jsonlite::fromJSON(glue("{atlas_http}/{v}/app/taxa.json")); tibble(key = x$key, sci = x$sci) }
+has_old <- q("SELECT DISTINCT ms_merge_key key FROM o.taxon_model WHERE ds_key = 'rng_iucn'")$key
+has_pub <- q("SELECT DISTINCT t.scientific_name sci FROM read_parquet('{atlas_http}/{ver_pub}/tables/taxon_model.parquet') m JOIN read_parquet('{atlas_http}/{ver_pub}/tables/taxon.parquet') t USING (taxon_id) WHERE m.ds_key = 'rng_iucn'")$sci
+tx_old  <- taxa_of(ver_old); tx_pub <- taxa_of(ver_pub)
+stopifnot("the Atlas lists no species" = nrow(tx_old) > 1e4 && nrow(tx_pub) > 1e4, "no species has an IUCN range in the Atlas" = length(has_old) > 1e3 && length(has_pub) > 1e3)
+atlas_links <- function(i) {
+  s   <- filter(sp, id == i); k <- glue("ms_merge|WORMS:{s$worms_id}")
+  url <- function(base, key, rng) glue("{base}?lens=species&sp={utils::URLencode(key, reserved = TRUE)}{if (rng) '&in=rng_iucn' else ''}")
+  p   <- filter(tx_pub, sci %in% c(s$scientific_name, s$worms_name)) |> head(1)
+  l <- c(if (k %in% tx_old$key) glue("[{ver_old} (sign-in)]({url(glue('https://preview.marinesensitivity.org/{ver_old}/atlas/'), k, k %in% has_old)})"),
+         if (nrow(p)) glue("[{ver_pub} (public)]({url('https://marinesensitivity.org/atlas/', p$key, p$sci %in% has_pub)})"))
+  new <- glue("https://pmtiles.io/#url={utils::URLencode(glue('{store_base}/marine-atlas/ranges/rng_iucn/pmtiles/{i}_{s$key}.pmtiles'), reserved = TRUE)}")
+  paste0(if (length(l)) paste("Range in use now, in the interactive Atlas:", paste(l, collapse = " · ")) else glue("Not in the Atlas: neither {ver_old} nor {ver_pub} holds this species"),
+         glue(". New range, on an interactive map: [open its parts]({new})."))
+}
+# area of each category, over the whole ocean and in US waters
+areas_of <- function(tbl) q("SELECT id, part, sum(area_km2) km2, coalesce(sum(area_km2) FILTER (in_usa), 0) us_km2 FROM {tbl} JOIN o.cell USING (cell_id) GROUP BY ALL")
+km2 <- function(x) if_else(x > 0 & x < 1, "< 1", n0(round(x)))
+pct <- function(x) if (sum(x) == 0) rep("–", length(x)) else if_else(x > 0 & x / sum(x) < .001, "< 0.1%", scales::percent(x / sum(x), .1))
+area_table <- function(i, areas, col) {
+  d <- filter(areas, id == i) |> mutate(part = factor(part, names(col))) |> arrange(part)
+  stopifnot("no area for a species" = nrow(d) > 0, "a category has no colour" = !anyNA(d$part), "an area is missing" = !anyNA(d$km2))
+  bind_rows(transmute(d, Category = swatch(as.character(part), col), `Area, km²` = km2(km2), `% of total` = pct(km2), `US waters, km²` = km2(us_km2), `% of US total` = pct(us_km2)),
+            tibble(Category = "**Total**", `Area, km²` = km2(sum(d$km2)), `% of total` = "100%", `US waters, km²` = km2(sum(d$us_km2)), `% of US total` = if (sum(d$us_km2) > 0) "100%" else "–")) |>
+    kable(format = "pipe", align = "lrrrr") |> paste(collapse = "\n")
+}
+a_parts <- areas_of("parts")
+stopifnot("the areas and the cell counts list other species" = setequal(a_parts$id, d_parts$id))
 
 land <- suppressWarnings(st_cast(st_geometry(rnaturalearth::ne_countries(scale = 50, returnclass = "sf")), "POLYGON"))
 # blocks of k cells, in the frame (-180..180 or 0..360) that needs less width
@@ -110,14 +154,14 @@ map_parts <- function(d, col = part_col, w = 5 * .05) {
   xl <- range(d$x) + c(-3, 3); yl <- pmin(pmax(range(d$y) + c(-3, 3), -88), 88)
   if (diff(xl) < 25) xl <- mean(xl) + c(-12.5, 12.5); if (diff(yl) < 14) yl <- mean(yl) + c(-7, 7)
   world <- if (max(xl) > 180) c(land, st_set_crs(land + c(360, 0), st_crs(land))) else land
-  ggplot() + geom_tile(data = d, aes(x, y, fill = factor(part, names(col))), width = w, height = w) +
+  ggplot() + geom_tile(data = d, aes(x, y, fill = factor(part, names(col))), width = w * 1.04, height = w * 1.04) +   # a hair wider: no lines between tiles
     geom_sf(data = st_sf(geometry = world), fill = "grey88", colour = "grey65", linewidth = .1) +
-    scale_fill_manual(values = col, name = NULL, drop = TRUE) + coord_sf(xlim = xl, ylim = yl, expand = FALSE) +
+    scale_fill_manual(values = col, name = NULL, limits = names(col), breaks = intersect(names(col), d$part)) + coord_sf(xlim = xl, ylim = yl, expand = FALSE) +
     labs(x = NULL, y = NULL) + theme_minimal(base_size = 10) + theme(legend.position = "bottom", panel.grid = element_line(linewidth = .15))
 }
 show_species <- function(r) {
-  cat(glue("\n\n### {r$scientific_name} ({r$category})\n\n{n0(r$n_kept)} cells without the added parts, {n0(r$added)} added ({round(r$times, 1)} times larger). US waters: {n0(r$n_us_kept)} and {n0(r$us_added)}.\n\n"))
-  print(map_parts(blocks(r$id))); cat("\n\n")
+  cat(glue("\n\n### {r$scientific_name} ({r$category})\n\nThe introduced and vagrant parts make the range {round(r$times, 1)} times larger. {atlas_links(r$id)}\n\n"), "\n\n")
+  print(map_parts(blocks(r$id))); cat("\n\n", area_table(r$id, a_parts, part_col), "\n\n", sep = "")
 }
 ```
 
@@ -263,7 +307,8 @@ rev |> filter(us > 0) |> transmute(Species = glue("*{scientific_name}*"), Catego
 
 ## Ranges that changed most in US waters
 
-Species in both the new download and the ranges `r ver_old` uses, by the US cells that differ.
+Species in both the new download and the ranges `r ver_old` uses, by the US cells that differ. The first 12 have a map and a table;
+here the percentages are of the old and the new range together.
 
 ```{r}
 #| label: redrawn
@@ -275,9 +320,9 @@ invisible(dbExecute(con, glue("
   WITH o AS (SELECT DISTINCT split_part(mdl_key, '|', 2)::INT id, cell_id FROM read_parquet('{old_f}') WHERE split_part(mdl_key, '|', 2)::INT IN ({paste(chg$id, collapse = ',')})),
        n AS (SELECT DISTINCT id::INT id, cell_id FROM r.range_cell WHERE in_mask AND id IN ({paste(chg$id, collapse = ',')}))
   SELECT coalesce(o.id, n.id) id, coalesce(o.cell_id, n.cell_id) cell_id,
-    CASE WHEN o.id IS NULL THEN 'only new' WHEN n.id IS NULL THEN 'only old' ELSE 'both' END part
+    CASE WHEN o.id IS NULL THEN 'only now' WHEN n.id IS NULL THEN 'only before' ELSE 'in both' END part
   FROM o FULL JOIN n ON o.id = n.id AND o.cell_id = n.cell_id")))
-d_chg <- q("SELECT id, count(*) FILTER (part = 'both') us_both, count(*) FILTER (part = 'only old') us_old, count(*) FILTER (part = 'only new') us_new
+d_chg <- q("SELECT id, count(*) FILTER (part = 'in both') us_both, count(*) FILTER (part = 'only before') us_old, count(*) FILTER (part = 'only now') us_new
             FROM redrawn JOIN us USING (cell_id) GROUP BY id") |>
   left_join(select(sp, id, scientific_name, class, category, year_published), by = "id") |> mutate(differ = us_old + us_new) |> filter(differ > 0) |> arrange(desc(differ))
 d_chg |> head(40) |> transmute(Species = glue("*{scientific_name}*"), Class = str_to_title(class), Category = category, Assessed = year_published,
@@ -291,9 +336,10 @@ d_chg |> head(40) |> transmute(Species = glue("*{scientific_name}*"), Class = st
 #| fig-width: 7
 #| fig-height: 3.8
 
+a_chg <- areas_of("redrawn")
 pwalk(head(d_chg, 12), \(id, scientific_name, category, ...) {
-  cat(glue("\n\n### {scientific_name} ({category}), redrawn\n\n"), "\n\n")
-  print(map_parts(blocks(id, "redrawn"), c(both = "#2a78d6", `only old` = "#eb6834", `only new` = "#1baf7a"))); cat("\n\n")
+  cat(glue("\n\n### {scientific_name} ({category}), redrawn\n\n{atlas_links(id)}\n\n"), "\n\n")
+  print(map_parts(blocks(id, "redrawn"), chg_col)); cat("\n\n", area_table(id, a_chg, chg_col), "\n\n", sep = "")
 })
 ```
 
