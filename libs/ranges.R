@@ -97,3 +97,10 @@ range_dist <- function(cfg, sp, manifest, test = FALSE) {
                         stats = list(ds_key = cfg$ds_key, ver = ver, source_version = cfg$version, n_species = nrow(sp), n_parquet = n))
   logger::log_info("{cfg$ds_key}: {n} species written to {dir_dist}")
 }
+
+# FAO's two codes in the IUCN vocabulary. DISPORDER 1 = the range at sea, 2 = in inland waters (measured, see the notebook);
+# PRESENCE 1 = certain, 2 = not certain -> IUCN 1 Extant, 6 Presence Uncertain. Stops on a code it does not know
+fao_range_codes <- function(disporder, presence) {
+  stopifnot("an FAO DISPORDER code this function does not know" = all(disporder %in% 1:2), "an FAO presence code this function does not know" = all(presence %in% 1:2))
+  tibble::tibble(at_sea = disporder == 1, presence = ifelse(presence == 1, 1L, 6L), origin = 1L, seasonal = 1L)
+}
